@@ -1,3 +1,11 @@
+# レシピ研究所
+
+個人向けの料理研究・レシピ記録アプリ（PWA）です。レシピのバージョン管理、調理記録、評価をもとにレシピを改良していくことを目的としています。
+
+公開URL: https://lostman829-maker.github.io/recipe-lab/
+
+---
+
 # React + TypeScript + Vite
 
 This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
