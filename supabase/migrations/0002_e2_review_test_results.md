@@ -6,8 +6,8 @@ Run: 2026-12-08, against the Tokyo project `wpwezlcdspmowfznlyvf`
 Method: the real Data API (PostgREST / RPC / Auth token grant) with two
 dedicated test users created for this run only:
 
-- A: `recipe-lab-e2-test-a@example.com` (`327ccc6f-b09c-45e5-8b29-afd31375fe28`)
-- B: `recipe-lab-e2-test-b@example.com` (`cab8f7d9-fe7c-4df9-8716-d75af8f0776a`)
+- テストユーザーA
+- テストユーザーB
 
 All data created during the run belongs to these two users. The users
 and their data are **still present** in the project; whether to delete
