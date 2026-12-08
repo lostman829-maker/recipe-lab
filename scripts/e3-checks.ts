@@ -25,7 +25,12 @@ import {
   type Draft,
   type DraftStore,
 } from '../src/data/drafts'
-import { SessionManager, runGuarded, type LocalDbHandle } from '../src/data/session'
+import {
+  SessionAbortedError,
+  SessionManager,
+  runGuarded,
+  type LocalDbHandle,
+} from '../src/data/session'
 import type { RowKey, SyncChange, SyncPage, SyncRow, SyncTableName } from '../src/data/schema'
 
 let passed = 0
@@ -620,6 +625,62 @@ async function testSessionConnections(): Promise<void> {
   check('re-registering closes the previous connection', events.includes('close:first'))
 }
 
+// ---------- 9b. 接続登録の防御：セッションユーザーと不一致の uid は登録しない（E3 最終レビュー対応） ----------
+
+async function throwsSessionAbort(name: string, fn: () => Promise<unknown>): Promise<void> {
+  try {
+    await fn()
+    check(name, false, 'no error thrown')
+  } catch (e) {
+    check(name, e instanceof SessionAbortedError, String(e))
+  }
+}
+
+async function testRegisterDbConnectionDefense(): Promise<void> {
+  console.log('== session: registerDbConnection rejects uid mismatch ==')
+  const events: string[] = []
+  const handle: LocalDbHandle = {
+    async close(): Promise<void> {},
+    async deleteDatabase(): Promise<void> {},
+  }
+  const session = new SessionManager(handle)
+  await session.switchUser('user-a')
+  await session.registerDbConnection('user-a', async () => {
+    events.push('close:user-a')
+  })
+
+  // セッションユーザーと違う uid の接続は登録されない。渡された接続は
+  // そのまま閉じられ、登録済み（user-a）の接続には触れない。
+  await throwsSessionAbort('registering another uid is rejected', () =>
+    session.registerDbConnection('user-b', async () => {
+      events.push('close:user-b-orphan')
+    }),
+  )
+  check(
+    'rejected connection is closed, registered one untouched',
+    events.join(',') === 'close:user-b-orphan',
+    events.join(','),
+  )
+  check('registered connection still belongs to user-a', session.connectedUid === 'user-a')
+
+  // ログアウト後（セッションユーザーなし）の登録も拒否される。
+  events.length = 0
+  await session.logout()
+  check('logout closed user-a connection', events.join(',') === 'close:user-a', events.join(','))
+  events.length = 0
+  await throwsSessionAbort('registering while logged out is rejected', () =>
+    session.registerDbConnection('user-a', async () => {
+      events.push('close:orphan-after-logout')
+    }),
+  )
+  check(
+    'orphan connection closed after rejection',
+    events.join(',') === 'close:orphan-after-logout',
+    events.join(','),
+  )
+  check('no connection registered after rejection', session.connectedUid === null)
+}
+
 // ---------- 10. 同期の世代ガード（E3 レビュー対応） ----------
 
 function pagingRpc(
@@ -734,6 +795,7 @@ async function main(): Promise<void> {
   await testSession()
   await testDeletionLogSemantics()
   await testSessionConnections()
+  await testRegisterDbConnectionDefense()
   await testSyncGenerationGuard()
   console.log(`\nE3 checks: ${passed} passed, ${failed} failed`)
   if (failed > 0) {

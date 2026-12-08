@@ -12,6 +12,11 @@
 // - deleteLocalData(uid) は、登録済み接続の uid が削除対象と一致する
 //   場合にだけその接続を閉じる。一致しない接続には一切触れず、別
 //   ユーザーの DB を誤って閉じたり削除したりしない。
+// - registerDbConnection は、現在のセッションユーザーと一致しない
+//   uid の接続を登録しない（E3 最終レビュー対応）。DB オープン待機中に
+//   ユーザーが切り替わると、遅れて完了した旧ユーザーの接続が登録され、
+//   新ユーザーの接続を閉じてしまう競合があるため。openUserDb 側でも
+//   登録前に uid を照合する（二重の防御）。
 
 import Dexie from 'dexie'
 import { dbNameForUser } from './db'
@@ -39,6 +44,16 @@ export interface SessionState {
   generation: number
 }
 
+/**
+ * セッションのユーザーが想定と変わっていたため、処理を中断したことを
+ * 示す。例えば DB のオープン待機中にユーザーが切り替わり、遅れて完了
+ * した旧ユーザーの DB を接続登録せずに破棄するケース。同期側の
+ * SyncAbortedError と対になる、セッション／接続側の中断シグナルで、
+ * 呼び出し側は「破棄された処理」として扱い、結果を画面や状態へ
+ * 反映しない。
+ */
+export class SessionAbortedError extends Error {}
+
 /** 登録済みの DB 接続。uid と必ずセットで保持する。 */
 interface DbConnection {
   uid: string
@@ -57,6 +72,10 @@ interface DbConnection {
  *   ローカル DB 自体は残す（再ログインで再開）。
  * - registerDbConnection(uid, closer)：開いた DB の close 関数を uid と
  *   紐付けて登録する。既に別の接続が登録されていれば先に閉じる。
+ *   ただし、現在のセッションユーザーと一致しない uid の接続は登録
+ *   しない。渡された接続はそのまま閉じ、SessionAbortedError を投げる
+ *   （オープン待機中のユーザー切替で遅れてきた旧ユーザーの接続が、
+ *   新ユーザーの接続を差し替えて閉じてしまう競合への防御）。
  * - deleteLocalData(uid)：削除対象ユーザーの接続だけを閉じてからローカル
  *   DB を削除する（ACC-06）。削除後は初回全件取得で復旧する。
  * - isCurrent(generation)：非同期応答の受け取り時に呼び、世代が
@@ -97,8 +116,25 @@ export class SessionManager {
   /**
    * 開いた Dexie 接続の close 関数を uid と紐付けて登録する。
    * 既存の接続があれば（別ユーザーのものも含め）先に閉じてから差し替える。
+   *
+   * ただし uid が現在のセッションユーザーと一致しない場合は登録しない。
+   * DB オープン待機中にユーザーが切り替わると、遅れて完了した旧
+   * ユーザーの接続がここへ届き、新ユーザーの接続を差し替えて閉じて
+   * しまう可能性があるためである。その場合、渡された接続は誰の管理
+   * にも入らないので、そのまま閉じてリークを防ぎ、
+   * SessionAbortedError を投げる。登録済みの接続には一切触れない。
    */
   async registerDbConnection(uid: string, closer: () => Promise<void>): Promise<void> {
+    if (uid !== this.state.uid) {
+      try {
+        await closer()
+      } catch {
+        // close の失敗より「登録を拒否した」ことを優先して伝える。
+      }
+      throw new SessionAbortedError(
+        `registerDbConnection: uid "${uid}" does not match the current session user`,
+      )
+    }
     const prev = this.connection
     this.connection = { uid, close: closer }
     if (prev && prev.close !== closer) {

@@ -93,3 +93,61 @@ scripts/e3-dexie-checks.mjs）
 - 認証付きライブ同期テストは E4 以降で実施予定（変更なし）。
 - fake-indexeddb は検証専用の devDependency として追加した
   （本番バンドルには含まれない）。
+
+---
+
+# E3 最終レビュー対応：openUserDb の非同期競合（2026-12-08）
+
+再レビューで残っていた1点（DB オープンとユーザー切替の競合）への
+対応と、追加テストの結果。
+
+## 修正内容
+
+`openUserDb` は「DB を開く → registerDbConnection で接続を登録する」
+流れのため、オープン待機中にユーザーが切り替わると、遅れて完了した
+旧ユーザーの DB が登録され、新ユーザーの接続を閉じてしまう可能性が
+あった。以下を対応した。
+
+1. **openUserDb の登録前照合（src/data/db.ts）**
+   - DB を開いた後、接続登録前に session.uid と対象 uid が一致するか
+     確認する。不一致なら開いた DB を close し、登録せずに
+     SessionAbortedError（新規追加、src/data/session.ts）で中断する。
+2. **registerDbConnection 側の防御（src/data/session.ts）**
+   - 現在の session.uid と一致しない uid の接続は登録しない。渡された
+     接続はそのまま閉じてリークを防ぎ、SessionAbortedError を投げる。
+     登録済みの接続には一切触れない（二重の防御）。
+3. 正常系・ログアウト・同一 uid への再切替などの既存挙動は変更なし。
+
+## 追加テスト
+
+### 競合テスト（scripts/e3-dexie-checks.ts、実 Dexie）
+
+RecipeDb.open を差し替えて A のオープン完了をゲートで止め、以下の
+順序を再現した。
+
+1. ユーザーA で openUserDb を開始（オープン未完了のまま待機）。
+2. B へ切り替え、B の openUserDb を完了させ接続登録する。
+3. A のオープンを完了させる。
+
+結果（すべて成功）:
+
+- B の接続が登録され、開いたまま維持される。
+- A の openUserDb は SessionAbortedError で中断し、A の接続は
+  登録されない。
+- A の DB は close される。
+- その後のログアウトで B の接続が閉じられる（正常系の維持）。
+
+### 登録防御の単体テスト（scripts/e3-checks.ts、スタブ）
+
+- セッションユーザーと違う uid の登録は SessionAbortedError で拒否
+  され、渡された接続だけが閉じられ、登録済みの接続は維持される。
+- ログアウト後（セッションユーザーなし）の登録も拒否され、渡された
+  接続は閉じられる（すべて成功）。
+
+### 集計
+
+- scripts/e3-checks.ts：79件成功・0件失敗（既存72件はすべて継続
+  成功、新規7件）
+- scripts/e3-dexie-checks.ts：28件成功・0件失敗（既存23件はすべて
+  継続成功、新規5件）
+- `npm run build`（tsc + vite build）：成功

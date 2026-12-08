@@ -13,7 +13,7 @@ import {
   openUserDb,
 } from '../src/data/db'
 import { applyChanges } from '../src/data/sync'
-import { SessionManager } from '../src/data/session'
+import { SessionAbortedError, SessionManager } from '../src/data/session'
 import { discardDraft, loadDraft, saveDraft } from '../src/data/drafts'
 import type { SyncChange } from '../src/data/schema'
 
@@ -177,6 +177,83 @@ async function testSessionWithRealDb(): Promise<void> {
   await Dexie.delete(dbNameForUser('test-user-e'))
 }
 
+async function testOpenUserDbRace(): Promise<void> {
+  console.log('== openUserDb race: user switch while A is still opening ==')
+  const session = new SessionManager()
+  const uidA = 'race-user-a'
+  const uidB = 'race-user-b'
+  await Dexie.delete(dbNameForUser(uidA))
+  await Dexie.delete(dbNameForUser(uidB))
+
+  // A の DB オープンだけをゲートで止め、完了タイミングを制御する。
+  // openUserDb は new RecipeDb(uid) の後に db.open() を呼ぶため、
+  // プロトタイプの open を差し替えれば順序を再現できる。
+  const originalOpen = RecipeDb.prototype.open
+  const holderA: { db: RecipeDb | null } = { db: null }
+  let markOpenAStarted: () => void = () => undefined
+  let releaseOpenA: () => void = () => undefined
+  const openAStarted = new Promise<void>((resolve) => {
+    markOpenAStarted = resolve
+  })
+  const gateA = new Promise<void>((resolve) => {
+    releaseOpenA = resolve
+  })
+  RecipeDb.prototype.open = (async function (this: RecipeDb) {
+    if (this.uid === uidA) {
+      holderA.db = this
+      markOpenAStarted()
+      await gateA
+    }
+    return originalOpen.call(this)
+  }) as typeof originalOpen
+
+  try {
+    await session.switchUser(uidA)
+    // A のオープンを開始する。open() の完了はゲートで止まっている。
+    let resolvedA = false
+    let errorA: unknown = null
+    const settledA = openUserDb(session, uidA).then(
+      () => {
+        resolvedA = true
+      },
+      (e: unknown) => {
+        errorA = e
+      },
+    )
+    await openAStarted
+
+    // オープン待機中に B へ切り替え、B の接続登録まで完了させる。
+    await session.switchUser(uidB)
+    const dbB = await openUserDb(session, uidB)
+    check(
+      'race: B registered while A still opening',
+      session.connectedUid === uidB && dbB.isOpen(),
+    )
+
+    // A のオープンを完了させる。セッションは既に B なので、A は登録
+    // されずに閉じられ、SessionAbortedError で中断するはず。
+    releaseOpenA()
+    await settledA
+    check(
+      'race: stale A open aborted',
+      !resolvedA && errorA instanceof SessionAbortedError,
+      String(errorA),
+    )
+    check('race: A db closed', holderA.db !== null && !holderA.db.isOpen())
+    check(
+      'race: B connection survives A open completion',
+      session.connectedUid === uidB && dbB.isOpen(),
+    )
+
+    await session.logout()
+    check('race: logout closes B connection', !dbB.isOpen())
+  } finally {
+    RecipeDb.prototype.open = originalOpen
+    await Dexie.delete(dbNameForUser(uidA))
+    await Dexie.delete(dbNameForUser(uidB))
+  }
+}
+
 async function testUpgradeFromV1(): Promise<void> {
   console.log('== Dexie schema upgrade: v1 DB opened by current code ==')
   // E3 初版（v1）のスキーマだけを持つ DB を先に作る。
@@ -215,6 +292,7 @@ async function testUpgradeFromV1(): Promise<void> {
 async function main(): Promise<void> {
   await testDexieStore()
   await testSessionWithRealDb()
+  await testOpenUserDbRace()
   await testUpgradeFromV1()
   console.log(`\nE3 Dexie checks: ${passed} passed, ${failed} failed`)
   if (failed > 0) {

@@ -6,7 +6,7 @@
 
 import Dexie, { type Table } from 'dexie'
 import type { ChangeStore } from './sync'
-import type { SessionManager } from './session'
+import { SessionAbortedError, type SessionManager } from './session'
 import type { Draft, DraftKind, DraftStore } from './drafts'
 import type {
   CookingRecordRow,
@@ -241,10 +241,23 @@ export class DexieDraftStore implements DraftStore {
  * ユーザーのローカル DB を開き、接続をセッションへ uid 付きで登録する
  * （E4 のログイン直後に呼ぶ想定）。ログアウト／ユーザー切替／対象
  * ユーザーのデータ削除のときは、SessionManager がこの接続を閉じる。
+ *
+ * 競合への防御（E3 最終レビュー対応）：DB オープンの待機中にユーザーが
+ * 切り替わると、この DB が遅れて登録され、新ユーザーの接続を閉じて
+ * しまう可能性がある。そのため、開いた直後にセッションのユーザーと
+ * 対象 uid が一致するか確認し、不一致なら開いた DB を閉じて登録せず、
+ * SessionAbortedError で中断する。registerDbConnection 側にも同じ
+ * 照合がある（二重の防御）。
  */
 export async function openUserDb(session: SessionManager, uid: string): Promise<RecipeDb> {
   const db = new RecipeDb(uid)
   await db.open()
+  if (session.uid !== uid) {
+    db.close()
+    throw new SessionAbortedError(
+      `openUserDb: session user changed while opening the db for "${uid}"`,
+    )
+  }
   await session.registerDbConnection(uid, async () => {
     db.close()
   })
