@@ -33,7 +33,7 @@ to curl, after which the runs were stable).
 | VER (versions) | 11 | 11 | 0 | 0 |
 | AGG (aggregates) | 1 | 1 | 0 | 0 |
 | **Checklist total** | **64** | **63** | **0** | **1** |
-| Review-fix extras (FIX-*, C, X-*, SNAP-IMM, …) | 21 | 21 | 0 | 0 |
+| Review-fix extras (FIX-*, C, X-*, SNAP-IMM, …) | 23 | 23 | 0 | 0 |
 
 ## Checklist results (NOTES §2)
 
