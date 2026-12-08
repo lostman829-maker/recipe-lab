@@ -9,6 +9,7 @@ import {
   requestHash,
 } from '../src/data/canonical'
 import {
+  SyncAbortedError,
   SyncApplyError,
   SyncClient,
   SyncValidationError,
@@ -107,7 +108,13 @@ class MemoryChangeStore implements ChangeStore {
     rowKey: RowKey,
     syncRevision: number,
   ): Promise<void> {
-    this.deletions.push({ table, rowKey, syncRevision })
+    // ChangeStore の契約どおり (table, rowKey, syncRevision) で一意化する
+    // （Dexie 実装の一意キー put と同じ意味論）。
+    const key = `${table}|${syncRevision}|${JSON.stringify(rowKey)}`
+    const dup = this.deletions.some(
+      (d) => `${d.table}|${d.syncRevision}|${JSON.stringify(d.rowKey)}` === key,
+    )
+    if (!dup) this.deletions.push({ table, rowKey, syncRevision })
   }
 
   async getCursor(): Promise<{ cursor: number; upperRevision: number | null }> {
@@ -471,8 +478,8 @@ async function testSession(): Promise<void> {
   const fresh = await runGuarded(session, async () => 'fresh-result')
   check('current-generation response kept', fresh === 'fresh-result')
 
-  // ACC-06：削除は close → delete の順。
-  session.registerDbCloser(async () => {
+  // ACC-06：削除は close → delete の順（接続は uid と紐付けて登録する）。
+  await session.registerDbCloser('user-2', async () => {
     order.push('close')
   })
   await session.deleteLocalData('user-2')
@@ -481,6 +488,238 @@ async function testSession(): Promise<void> {
     order.length === 2 && order[0] === 'close' && order[1] === 'delete',
     order.join(','),
   )
+}
+
+// ---------- 8. 削除ログの重複排除と補助化（E3 レビュー対応） ----------
+
+async function testDeletionLogSemantics(): Promise<void> {
+  console.log('== deletion log: dedupe on reapply, failure is auxiliary ==')
+  const deletePage: SyncChange[] = [
+    {
+      table: 'recipe_tags',
+      op: 'upsert',
+      sync_revision: 1,
+      row: {
+        recipe_id: 'r1',
+        tag_id: 't1',
+        created_at: '2026-12-08T00:00:00Z',
+        sync_revision: 1,
+      },
+    },
+    {
+      table: 'recipe_tags',
+      op: 'delete',
+      sync_revision: 2,
+      row_key: { recipe_id: 'r1', tag_id: 't1' },
+    },
+  ]
+
+  // 同じページを再適用しても監査ログは重複しない。
+  const store = new MemoryChangeStore()
+  await applyChanges(store, deletePage)
+  await applyChanges(store, deletePage)
+  check('reapplying same page does not duplicate deletion log', store.deletions.length === 1)
+  check('row stays deleted after reapply', store.count('recipe_tags') === 0)
+
+  // ログ記録が失敗しても同期本体（削除の適用）は止まらない。
+  class FailingLogStore extends MemoryChangeStore {
+    override async logDeletion(): Promise<void> {
+      throw new Error('simulated log write failure')
+    }
+  }
+  const store2 = new FailingLogStore()
+  let threw = false
+  try {
+    await applyChanges(store2, deletePage)
+  } catch {
+    threw = true
+  }
+  check('log failure does not stop sync apply', !threw)
+  check('row deleted despite log failure', store2.count('recipe_tags') === 0)
+}
+
+// ---------- 9. 接続管理：ログアウト／切替／削除の対象一致（E3 レビュー対応） ----------
+
+async function testSessionConnections(): Promise<void> {
+  console.log('== session: connection lifecycle and delete target matching ==')
+  const events: string[] = []
+  const handle: LocalDbHandle = {
+    async close(): Promise<void> {
+      events.push('handle-close')
+    },
+    async deleteDatabase(uid: string): Promise<void> {
+      events.push(`delete:${uid}`)
+    },
+  }
+
+  // ログアウトで接続が閉じられる。
+  const s1 = new SessionManager(handle)
+  await s1.switchUser('user-a')
+  await s1.registerDbConnection('user-a', async () => {
+    events.push('close:user-a')
+  })
+  check('connectedUid tracks registration', s1.connectedUid === 'user-a')
+  await s1.logout()
+  check(
+    'logout closes the open connection',
+    events.includes('close:user-a') && s1.connectedUid === null,
+    events.join(','),
+  )
+
+  // ユーザー切替で旧ユーザーの接続が閉じられる。
+  events.length = 0
+  const s2 = new SessionManager(handle)
+  await s2.switchUser('user-a')
+  await s2.registerDbConnection('user-a', async () => {
+    events.push('close:user-a')
+  })
+  await s2.switchUser('user-b')
+  check(
+    'switchUser closes previous user connection',
+    events.includes('close:user-a') && s2.connectedUid === null,
+    events.join(','),
+  )
+
+  // 同じユーザーへの再切り替えでは接続を閉じない。
+  events.length = 0
+  await s2.registerDbConnection('user-b', async () => {
+    events.push('close:user-b')
+  })
+  await s2.switchUser('user-b')
+  check('switchUser to same user keeps connection', !events.includes('close:user-b'))
+
+  // 別ユーザーのデータ削除では、開いている接続に触れない。
+  events.length = 0
+  await s2.deleteLocalData('user-a')
+  check(
+    'deleteLocalData(other user) leaves open connection untouched',
+    !events.includes('close:user-b') && events.includes('delete:user-a'),
+    events.join(','),
+  )
+  check('connection still registered for user-b', s2.connectedUid === 'user-b')
+
+  // 自分のデータ削除では、接続を閉じてから削除する。
+  events.length = 0
+  await s2.deleteLocalData('user-b')
+  check(
+    'deleteLocalData(own) closes then deletes',
+    events.length === 2 && events[0] === 'close:user-b' && events[1] === 'delete:user-b',
+    events.join(','),
+  )
+
+  // 接続の差し替え時は前の接続が閉じられる。
+  events.length = 0
+  const s3 = new SessionManager(handle)
+  await s3.switchUser('user-a')
+  await s3.registerDbConnection('user-a', async () => {
+    events.push('close:first')
+  })
+  await s3.registerDbConnection('user-a', async () => {
+    events.push('close:second')
+  })
+  check('re-registering closes the previous connection', events.includes('close:first'))
+}
+
+// ---------- 10. 同期の世代ガード（E3 レビュー対応） ----------
+
+function pagingRpc(
+  onCall?: (cursor: number) => Promise<void>,
+): { rpc: SyncRpc; calls: { cursor: number }[] } {
+  const calls: { cursor: number }[] = []
+  const rpc: SyncRpc = async ({ cursor, upper, limit }) => {
+    calls.push({ cursor })
+    if (onCall) await onCall(cursor)
+    const all = makeChanges([1, 2, 3, 4, 5])
+    const page = all.filter(
+      (c) => c.sync_revision > cursor && c.sync_revision <= (upper ?? 10),
+    )
+    const slice = page.slice(0, limit)
+    const last = slice[slice.length - 1]
+    return {
+      changes: slice,
+      next_cursor: last ? last.sync_revision : cursor,
+      upper_revision: 10,
+      has_more: page.length > limit,
+    } satisfies SyncPage
+  }
+  return { rpc, calls }
+}
+
+async function throwsAbort(name: string, fn: () => Promise<unknown>): Promise<void> {
+  try {
+    await fn()
+    check(name, false, 'no error thrown')
+  } catch (e) {
+    check(name, e instanceof SyncAbortedError, String(e))
+  }
+}
+
+async function testSyncGenerationGuard(): Promise<void> {
+  console.log('== sync: session generation guard ==')
+  const stubHandle: LocalDbHandle = {
+    async close(): Promise<void> {},
+    async deleteDatabase(): Promise<void> {},
+  }
+
+  // 正常系：セッションが変わらなければガード付きでも完了する。
+  {
+    const session = new SessionManager(stubHandle)
+    await session.switchUser('user-a')
+    const store = new MemoryChangeStore()
+    const { rpc } = pagingRpc()
+    const client = new SyncClient({ rpc, store, limit: 2, session })
+    const result = await client.syncCycle()
+    check('guarded sync completes', result.appliedChanges === 5 && store.count('recipes') === 5)
+  }
+
+  // RPC 応答前にログアウト：応答は Dexie へ適用されず、カーソルも進まない。
+  {
+    const session = new SessionManager(stubHandle)
+    await session.switchUser('user-a')
+    const store = new MemoryChangeStore()
+    const { rpc } = pagingRpc(async () => {
+      await session.logout()
+    })
+    const client = new SyncClient({ rpc, store, limit: 2, session })
+    await throwsAbort('logout during RPC aborts the cycle', () => client.syncCycle())
+    check('stale response not applied after logout', store.count('recipes') === 0)
+    check('cursor not advanced after abort', store.cursor === 0)
+  }
+
+  // 2ページ目の応答前にユーザー切替：1ページ目までで止まり、続きは適用しない。
+  {
+    const session = new SessionManager(stubHandle)
+    await session.switchUser('user-a')
+    const store = new MemoryChangeStore()
+    const { rpc } = pagingRpc(async (cursor) => {
+      if (cursor === 2) await session.switchUser('user-b')
+    })
+    const client = new SyncClient({ rpc, store, limit: 2, session })
+    await throwsAbort('user switch mid-cycle aborts the cycle', () => client.syncCycle())
+    check('only pages before the switch were applied', store.count('recipes') === 2)
+    check('cursor stays at last applied page', store.cursor === 2)
+  }
+
+  // ストアの uid がセッションと食い違う場合は、RPC を出す前に止める。
+  {
+    const session = new SessionManager(stubHandle)
+    await session.switchUser('user-a')
+    const store = new MemoryChangeStore()
+    ;(store as { uid?: string }).uid = 'user-x'
+    const { rpc, calls } = pagingRpc()
+    const client = new SyncClient({ rpc, store, limit: 2, session })
+    let caught: unknown = null
+    try {
+      await client.syncCycle()
+    } catch (e) {
+      caught = e
+    }
+    check(
+      'store/session uid mismatch rejected before fetching',
+      caught instanceof SyncApplyError && calls.length === 0,
+      String(caught),
+    )
+  }
 }
 
 // ---------- 実行 ----------
@@ -493,6 +732,9 @@ async function main(): Promise<void> {
   await testDeletions()
   await testDrafts()
   await testSession()
+  await testDeletionLogSemantics()
+  await testSessionConnections()
+  await testSyncGenerationGuard()
   console.log(`\nE3 checks: ${passed} passed, ${failed} failed`)
   if (failed > 0) {
     console.log(`failures: ${failures.join(', ')}`)

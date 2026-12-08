@@ -6,6 +6,7 @@
 // 純粋関数として切り出し、RPC 呼び出しだけを薄く包む。
 
 import type { SupabaseClient } from '@supabase/supabase-js'
+import type { SessionManager } from './session'
 import type {
   MasterRow,
   RowKey,
@@ -21,6 +22,12 @@ export const SYNC_MAX_LIMIT = 1000
 
 export class SyncValidationError extends Error {}
 export class SyncApplyError extends Error {}
+/**
+ * 同期中にセッション世代が変わった（ログアウト／ユーザー切替）ため、
+ * 古い同期サイクルを破棄したことを示す。呼び出し側は「破棄された
+ * 同期」として扱い、結果を画面や状態へ反映しない。
+ */
+export class SyncAbortedError extends Error {}
 
 /**
  * get_sync_changes 呼び出し引数のクライアント側検証（v2.4 §2＋v2.5 §1）。
@@ -57,9 +64,23 @@ export function validateSyncArgs(args: {
 
 /** 変更適用先の口。Dexie 実装は db.ts、テストはメモリ実装を使う。 */
 export interface ChangeStore {
+  /**
+   * このストアが属するユーザー（任意）。同期クライアントがセッションの
+   * uid と照合し、別ユーザーの DB へ書き込む事故を防ぐために使う。
+   * Dexie 実装（DexieChangeStore）は DB の uid を返す。
+   */
+  readonly uid?: string
   upsert(table: SyncTableName, row: SyncRow): Promise<void>
   deleteRow(table: SyncTableName, rowKey: RowKey): Promise<void>
-  /** 適用済み削除イベントの監査ログ（SYN-09 の確認用）。失敗しても同期は止めない。 */
+  /**
+   * 適用済み削除イベントの監査ログ（SYN-09 の確認用）。
+   * これは補助的な監査処理であり、同期の必須処理ではない：
+   * - (table, rowKey, syncRevision) で一意であり、再適用で重複しない
+   *   ことを実装側が保証する（Dexie 実装は一意キーの put）。
+   * - 記録に失敗しても同期本体は止めない（applyChanges 側で例外を
+   *   飲み込む）。削除そのものの適用（deleteRow）が本体であり、
+   *   ログはその確認用にすぎない。
+   */
   logDeletion(table: SyncTableName, rowKey: RowKey, syncRevision: number): Promise<void>
   getCursor(): Promise<{ cursor: number; upperRevision: number | null }>
   putCursor(cursor: number, upperRevision: number): Promise<void>
@@ -74,8 +95,19 @@ export interface ChangeStore {
  * sync_deletions 行自体が upsert として返ることはサーバー仕様上ない
  * （v2.4 §3.4）。万一 table が同期対象外の場合は適用せず例外にする。
  * delete イベントは recipe_methods / recipe_tags の2テーブルのみが対象。
+ *
+ * 削除の監査ログ（logDeletion）は補助処理であり、記録に失敗しても
+ * 同期本体は止めない（例外を飲み込んで続行する）。削除の適用自体
+ * （deleteRow）は本体処理であり、失敗すれば例外のまま伝播する。
+ *
+ * guard が渡された場合、各変更の適用直前に呼び出す。guard が例外を
+ * 投げたら（例：セッション世代が変わった）適用を中断する。
  */
-export async function applyChanges(store: ChangeStore, changes: SyncChange[]): Promise<void> {
+export async function applyChanges(
+  store: ChangeStore,
+  changes: SyncChange[],
+  guard?: () => void,
+): Promise<void> {
   const ordered = [...changes].sort((a, b) => {
     if (a.sync_revision !== b.sync_revision) return a.sync_revision - b.sync_revision
     if (a.table !== b.table) return a.table < b.table ? -1 : 1
@@ -84,6 +116,7 @@ export async function applyChanges(store: ChangeStore, changes: SyncChange[]): P
     return ka < kb ? -1 : ka > kb ? 1 : 0
   })
   for (const change of ordered) {
+    guard?.()
     if (!SYNC_TABLES.includes(change.table)) {
       throw new SyncApplyError(`unknown sync table: ${String(change.table)}`)
     }
@@ -94,7 +127,11 @@ export async function applyChanges(store: ChangeStore, changes: SyncChange[]): P
         throw new SyncApplyError(`delete event for unexpected table: ${change.table}`)
       }
       await store.deleteRow(change.table, change.row_key)
-      await store.logDeletion(change.table, change.row_key, change.sync_revision)
+      try {
+        await store.logDeletion(change.table, change.row_key, change.sync_revision)
+      } catch {
+        // 監査ログは補助処理。記録の失敗で同期本体を止めない。
+      }
     }
   }
 }
@@ -145,16 +182,39 @@ export interface SyncCycleResult {
  * 保存しているため、前回サイクルが途中で止まっていた場合は保存済み
  * の (cursor, R) から再開する（p_cursor <= p_upper の検証に適合）。
  * 保存済み R が無い場合のみ新規サイクル（0, NULL）から始める。
+ *
+ * セッション世代ガード（session を渡した場合）：開始時に uid と世代を
+ * 固定し、RPC 応答後・ページ適用中・カーソル保存前に確認する。同期中
+ * にログアウト／ユーザー切替があった場合、その応答以降は Dexie へ
+ * 適用せず SyncAbortedError でサイクルを破棄する。カーソルは適用済み
+ * ページまでしか進んでいないため、正しいユーザーの再同期は冪等に
+ * やり直せる。
  */
 export class SyncClient {
   private readonly rpc: SyncRpc
   private readonly store: ChangeStore
   private readonly limit: number
+  private readonly session: SessionManager | null
+  private readonly expectedUid: string | null
 
-  constructor(options: { rpc: SyncRpc; store: ChangeStore; limit?: number }) {
+  /**
+   * session を渡すと世代ガードが有効になる（E4 の画面接続では必須）。
+   * - uid は同期対象ユーザー。省略時は開始時点の session.uid を使う。
+   * - store に uid がある場合（Dexie 実装）は uid と一致しなければ
+   *   開始前に例外にする（同期先 DB が開始時 uid の DB である保証）。
+   */
+  constructor(options: {
+    rpc: SyncRpc
+    store: ChangeStore
+    limit?: number
+    session?: SessionManager
+    uid?: string
+  }) {
     this.rpc = options.rpc
     this.store = options.store
     this.limit = options.limit ?? SYNC_DEFAULT_LIMIT
+    this.session = options.session ?? null
+    this.expectedUid = options.uid ?? null
   }
 
   /** 1ページ取得する（検証つき）。 */
@@ -165,6 +225,36 @@ export class SyncClient {
 
   /** 1サイクル分の同期を実行する。 */
   async syncCycle(): Promise<SyncCycleResult> {
+    // 世代ガードの準備（E3 レビュー対応）：開始時に uid と世代を固定し、
+    // RPC 応答後・Dexie 適用前・ページ適用中・カーソル保存前に毎回
+    // 確認する。世代が変わっていたら SyncAbortedError で破棄し、
+    // 古い同期が新しいユーザーの DB・画面・状態を更新しないようにする。
+    const session = this.session
+    let guardUid: string | null = null
+    let guardGeneration: number | null = null
+    if (session) {
+      guardUid = this.expectedUid ?? session.uid
+      if (guardUid === null) {
+        throw new SyncAbortedError('sync started without an active session user')
+      }
+      if (session.uid !== guardUid) {
+        throw new SyncAbortedError(
+          `sync user mismatch: client=${guardUid} session=${session.uid ?? 'null'}`,
+        )
+      }
+      if (this.store.uid !== undefined && this.store.uid !== guardUid) {
+        throw new SyncApplyError(
+          `change store belongs to a different user: store=${this.store.uid} sync=${guardUid}`,
+        )
+      }
+      guardGeneration = session.generation
+    }
+    const assertCurrent = (): void => {
+      if (!session || guardGeneration === null) return
+      if (!session.isCurrent(guardGeneration) || session.uid !== guardUid) {
+        throw new SyncAbortedError('session changed during sync; discarding stale cycle')
+      }
+    }
     // 中断からの再開：前回サイクルが途中で止まっていた場合（保存済み
     // カーソル < 保存済み R）のみ、保存済みの (cursor, R) から続ける。
     // 前回サイクルが完了済み（cursor == R）の場合は新規サイクル
@@ -178,7 +268,11 @@ export class SyncClient {
     let upperRevision = resuming ? (saved.upperRevision as number) : 0
 
     for (;;) {
+      assertCurrent()
       const page = await this.fetchPage(cursor, upper)
+      // RPC 応答が返ってきた時点でもう一度確認する。応答待ちの間に
+      // ログアウト／切替されていたら、この応答は Dexie へ適用しない。
+      assertCurrent()
       if (upper === null) {
         // 初回応答で確定した R をこのサイクル全体で引き継ぐ。
         upperRevision = page.upper_revision
@@ -188,14 +282,17 @@ export class SyncClient {
           `upper_revision changed mid-cycle: ${upperRevision} -> ${page.upper_revision}`,
         )
       }
-      await applyChanges(this.store, page.changes)
+      // ページ適用中も変更ごとに世代を確認する（guard）。
+      await applyChanges(this.store, page.changes, assertCurrent)
       appliedChanges += page.changes.length
+      assertCurrent()
       // ページ適用が完了した時点で、適用済みの最後のリビジョンまで進める。
       await this.store.putCursor(page.next_cursor, upperRevision)
       cursor = page.next_cursor
       if (!page.has_more) break
     }
 
+    assertCurrent()
     // 全ページ完了：カーソルを R まで進める（最終ページで既に進んでいる
     // 場合は同じ値の再書き込みになる）。
     await this.store.putCursor(upperRevision, upperRevision)

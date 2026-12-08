@@ -6,6 +6,7 @@
 
 import Dexie, { type Table } from 'dexie'
 import type { ChangeStore } from './sync'
+import type { SessionManager } from './session'
 import type { Draft, DraftKind, DraftStore } from './drafts'
 import type {
   CookingRecordRow,
@@ -41,11 +42,32 @@ export interface SyncMeta {
 }
 
 export interface SyncDeletionLog {
-  id?: number
+  /**
+   * 一意キー（主キー）。(table, rowKey, syncRevision) から決定的に作る。
+   * 同じ削除イベントを再適用しても put で同じ行に上書きされるため、
+   * 監査ログが重複しない（E3 レビュー対応）。
+   */
+  key: string
   table: 'recipe_methods' | 'recipe_tags'
   rowKey: RowKey
   syncRevision: number
   appliedAt: string
+}
+
+/**
+ * 削除イベントの一意キーを作る。rowKey はキーを辞書順に並べて
+ * 安定した文字列にする（同じ内容ならキー順が違っても同じキーになる）。
+ */
+export function deletionLogKey(
+  table: 'recipe_methods' | 'recipe_tags',
+  rowKey: RowKey,
+  syncRevision: number,
+): string {
+  const row = Object.keys(rowKey)
+    .sort()
+    .map((k) => `${k}=${rowKey[k]}`)
+    .join('&')
+  return `${table}:${syncRevision}:${row}`
 }
 
 export interface MasterTableRow extends MasterRow {
@@ -73,10 +95,14 @@ export class RecipeDb extends Dexie {
   cooking_methods!: Table<MasterTableRow, string>
   sync_meta!: Table<SyncMeta, string>
   drafts!: Table<Draft, string>
-  sync_deletions_log!: Table<SyncDeletionLog, number>
+  sync_deletion_log!: Table<SyncDeletionLog, string>
+
+  /** この DB が属するユーザー。接続登録や同期先の照合に使う。 */
+  readonly uid: string
 
   constructor(uid: string) {
     super(dbNameForUser(uid))
+    this.uid = uid
     this.version(1).stores({
       recipes: 'id, owner_id, updated_at, sync_revision',
       recipe_versions: 'id, recipe_id, [recipe_id+version_no], sync_revision',
@@ -93,6 +119,15 @@ export class RecipeDb extends Dexie {
       drafts: 'key, kind, updatedAt',
       sync_deletions_log: '++id, table, syncRevision',
     })
+    // v2：削除監査ログを、(table, rowKey, syncRevision) 由来の一意キーを
+    // 主キーとする新テーブル sync_deletion_log へ移す（再適用時の重複
+    // 登録をキー設計で防ぐ）。Dexie は既存テーブルの主キー変更を
+    // サポートしない（UpgradeError になる）ため、旧テーブルは廃止して
+    // 新テーブルを作る。監査ログは補助データなので旧行は引き継がない。
+    this.version(2).stores({
+      sync_deletions_log: null,
+      sync_deletion_log: 'key, table, syncRevision',
+    })
   }
 }
 
@@ -100,8 +135,12 @@ export class RecipeDb extends Dexie {
 export class DexieChangeStore implements ChangeStore {
   private readonly db: RecipeDb
 
+  /** このストアが書き込む先のユーザー（DB の uid）。同期側の照合用。 */
+  readonly uid: string
+
   constructor(db: RecipeDb) {
     this.db = db
+    this.uid = db.uid
   }
 
   async upsert(table: SyncTableName, row: SyncRow): Promise<void> {
@@ -147,7 +186,10 @@ export class DexieChangeStore implements ChangeStore {
     syncRevision: number,
   ): Promise<void> {
     if (table !== 'recipe_methods' && table !== 'recipe_tags') return
-    await this.db.sync_deletions_log.add({
+    // 主キーが (table, rowKey, syncRevision) 由来の一意キーなので、
+    // 同じ削除イベントの再適用は put で同じ行を上書きし、重複しない。
+    await this.db.sync_deletion_log.put({
+      key: deletionLogKey(table, rowKey, syncRevision),
       table,
       rowKey,
       syncRevision,
@@ -193,6 +235,20 @@ export class DexieDraftStore implements DraftStore {
   listDrafts(kind: DraftKind): Promise<Draft[]> {
     return this.db.drafts.where('kind').equals(kind).toArray()
   }
+}
+
+/**
+ * ユーザーのローカル DB を開き、接続をセッションへ uid 付きで登録する
+ * （E4 のログイン直後に呼ぶ想定）。ログアウト／ユーザー切替／対象
+ * ユーザーのデータ削除のときは、SessionManager がこの接続を閉じる。
+ */
+export async function openUserDb(session: SessionManager, uid: string): Promise<RecipeDb> {
+  const db = new RecipeDb(uid)
+  await db.open()
+  await session.registerDbConnection(uid, async () => {
+    db.close()
+  })
+  return db
 }
 
 /** マスタ3種を Dexie へ入れる（fetchMasters の結果用）。 */

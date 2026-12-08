@@ -4,6 +4,14 @@
 // 画面ツリーを uid キーで再マウントする。非同期取得にはセッション世代を
 // 紐付け、世代が異なる応答は破棄する。ローカル DB 削除時は接続を閉じて
 // から削除する。ログアウトしてもローカル DB は残し、再ログインで再開できる。
+//
+// E3 レビュー対応（接続管理）：
+// - DB 接続は登録時に uid と紐付けて保持する。ログアウト時とユーザー
+//   切替時は、旧ユーザーの接続を閉じてから参照を破棄する（閉じ忘れて
+//   接続が残ったまま DB 削除や別ユーザーの操作に干渉しないように）。
+// - deleteLocalData(uid) は、登録済み接続の uid が削除対象と一致する
+//   場合にだけその接続を閉じる。一致しない接続には一切触れず、別
+//   ユーザーの DB を誤って閉じたり削除したりしない。
 
 import Dexie from 'dexie'
 import { dbNameForUser } from './db'
@@ -31,22 +39,36 @@ export interface SessionState {
   generation: number
 }
 
+/** 登録済みの DB 接続。uid と必ずセットで保持する。 */
+interface DbConnection {
+  uid: string
+  close: () => Promise<void>
+}
+
 /**
- * セッション世代の管理。E4 のログイン UI がこのクラスを使い、
+ * セッション世代と DB 接続の管理。E4 のログイン UI がこのクラスを使い、
  * App 側は uid をキーに画面ツリーを再マウントする。
  *
- * - switchUser(uid)：別ユーザーへ切り替える。メモリ上のキャッシュ破棄
- *   を呼び出し側へ通知するため generation を進め、新しい uid を返す。
- * - logout()：uid を null にし generation を進める。ローカル DB は
- *   残す（再ログインで再開）。
- * - deleteLocalData(uid)：接続を閉じてからローカル DB を削除する
- *   （ACC-06）。削除後は初回全件取得で復旧する。
+ * - switchUser(uid)：別ユーザーへ切り替える。状態（uid・世代）は即座に
+ *   更新し、旧ユーザーの DB 接続が登録されていれば閉じてから返す。
+ *   同じ uid への切り替えでは接続は閉じない（同じ DB を開き直す必要は
+ *   ないため）。
+ * - logout()：uid を null にし世代を進め、開いている DB 接続を閉じる。
+ *   ローカル DB 自体は残す（再ログインで再開）。
+ * - registerDbConnection(uid, closer)：開いた DB の close 関数を uid と
+ *   紐付けて登録する。既に別の接続が登録されていれば先に閉じる。
+ * - deleteLocalData(uid)：削除対象ユーザーの接続だけを閉じてからローカル
+ *   DB を削除する（ACC-06）。削除後は初回全件取得で復旧する。
  * - isCurrent(generation)：非同期応答の受け取り時に呼び、世代が
  *   異なれば応答を破棄する（ACC-05）。
+ *
+ * switchUser / logout は状態更新を同期的に行うため、await しなくても
+ * 直後の uid / generation の読み取りは新しい状態を返す。返り値の
+ * Promise は「旧接続の close 完了」まで待つためのものである。
  */
 export class SessionManager {
   private state: SessionState = { uid: null, generation: 0 }
-  private closeDb: (() => Promise<void>) | null = null
+  private connection: DbConnection | null = null
 
   private readonly dbHandle: LocalDbHandle
 
@@ -62,23 +84,54 @@ export class SessionManager {
     return this.state.generation
   }
 
-  /** 現在開いている Dexie 接続の close 関数を登録する。 */
-  registerDbCloser(closer: () => Promise<void>): void {
-    this.closeDb = closer
-  }
-
-  /** ログイン／ユーザー切り替え。世代を進め、uid を返す。 */
-  switchUser(uid: string): SessionState {
-    this.state = { uid, generation: this.state.generation + 1 }
+  /** 現在のセッション状態のスナップショット（同期開始時の記録用）。 */
+  snapshot(): SessionState {
     return { ...this.state }
   }
 
-  /** ログアウト。メモリ上の状態破棄は呼び出し側（React の state 破棄＋
-   *  uid キーでの再マウント）で行い、ここでは世代だけを進める。
-   * ローカル DB は残す。 */
-  logout(): SessionState {
+  /** 現在開いている DB 接続の uid。未登録なら null。 */
+  get connectedUid(): string | null {
+    return this.connection?.uid ?? null
+  }
+
+  /**
+   * 開いた Dexie 接続の close 関数を uid と紐付けて登録する。
+   * 既存の接続があれば（別ユーザーのものも含め）先に閉じてから差し替える。
+   */
+  async registerDbConnection(uid: string, closer: () => Promise<void>): Promise<void> {
+    const prev = this.connection
+    this.connection = { uid, close: closer }
+    if (prev && prev.close !== closer) {
+      await prev.close()
+    }
+  }
+
+  /**
+   * 後方互換用の別名。E3 初版の registerDbCloser(closer) とは引数が
+   * 異なり、uid を必須とする（接続とユーザーの対応を曖昧にしないため）。
+   */
+  async registerDbCloser(uid: string, closer: () => Promise<void>): Promise<void> {
+    return this.registerDbConnection(uid, closer)
+  }
+
+  /** ログイン／ユーザー切り替え。世代を進め、旧ユーザーの接続を閉じる。 */
+  async switchUser(uid: string): Promise<SessionState> {
+    const stale =
+      this.connection && this.connection.uid !== uid ? this.connection : null
+    if (stale) this.connection = null
+    this.state = { uid, generation: this.state.generation + 1 }
+    if (stale) await stale.close()
+    return { ...this.state }
+  }
+
+  /** ログアウト。DB 接続を閉じてから参照を破棄する。ローカル DB は残す。
+   * メモリ上の状態破棄は呼び出し側（React の state 破棄＋uid キーでの
+   * 再マウント）で行う。 */
+  async logout(): Promise<SessionState> {
+    const conn = this.connection
+    this.connection = null
     this.state = { uid: null, generation: this.state.generation + 1 }
-    this.closeDb = null
+    if (conn) await conn.close()
     return { ...this.state }
   }
 
@@ -88,15 +141,16 @@ export class SessionManager {
   }
 
   /**
-   * ローカル DB を削除する。先に接続を閉じてから削除する（ACC-06）。
-   * closer が未登録の場合は dbHandle.close() を呼ぶ。
+   * ローカル DB を削除する。削除対象と接続ユーザーが一致する場合にだけ
+   * その接続を先に閉じてから削除する（ACC-06）。別ユーザーの接続が
+   * 開いている場合は、その接続には触れずに対象 DB だけを削除する
+   * （別ユーザーの DB を誤って閉じたり削除したりしない）。
    */
   async deleteLocalData(uid: string): Promise<void> {
-    if (this.closeDb) {
-      await this.closeDb()
-      this.closeDb = null
-    } else {
-      await this.dbHandle.close()
+    if (this.connection && this.connection.uid === uid) {
+      const conn = this.connection
+      this.connection = null
+      await conn.close()
     }
     await this.dbHandle.deleteDatabase(uid)
   }
@@ -106,6 +160,9 @@ export class SessionManager {
  * 非同期処理を世代ガードつきで実行する。処理開始時の世代を記録し、
  * 完了時に世代が変わっていたら結果を破棄して undefined を返す。
  * 呼び出し側は undefined を「破棄された応答」として扱う。
+ * 注意：これは完了時点の判定であり、処理中の副作用は防げない。
+ * 副作用を持つ処理（同期の Dexie 適用など）は SyncClient の世代
+ * ガード（適用直前の確認）を使うこと。
  */
 export async function runGuarded<T>(
   session: SessionManager,
