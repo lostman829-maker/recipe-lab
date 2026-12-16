@@ -98,7 +98,7 @@ const EXPECTED_TRANSITIONS: Record<AuthPhase, readonly AuthPhase[]> = {
   sessionUnverified: ['ready', 'readyStale', 'signedOut', 'authenticating', 'restoringSession', 'signingOut'],
   signingOut: ['signedOut', 'bootstrapError'],
   bootstrapError: ['booting', 'signedOut', 'restoringSession', 'signingOut'],
-  fatalDataError: ['booting', 'signedOut'],
+  fatalDataError: ['booting', 'signedOut', 'signingOut'],
 }
 check('状態は13種', AUTH_PHASES.length === 13 && Object.keys(AUTH_PHASE_TRANSITIONS).length === 13)
 check(
@@ -136,6 +136,7 @@ check('bootstrapError→restoringSession 可（再試行ボタンでprofiles取�
 check('bootstrapError→booting 可（再読み込み）', canTransitionAuthPhase('bootstrapError', 'booting'))
 check('bootstrapError→signingOut 可（ログアウト導線）', canTransitionAuthPhase('bootstrapError', 'signingOut'))
 check('bootstrapError→signedOut 可', canTransitionAuthPhase('bootstrapError', 'signedOut'))
+check('fatalDataError→signingOut 可（エラー画面のログアウト導線と一致）', canTransitionAuthPhase('fatalDataError', 'signingOut'))
 // 重点ケース（禁止）
 check('signedOut→ready 不可（初期化を飛ばせない）', !canTransitionAuthPhase('signedOut', 'ready'))
 check('fatalDataError→ready 不可（自動継続しない）', !canTransitionAuthPhase('fatalDataError', 'ready'))

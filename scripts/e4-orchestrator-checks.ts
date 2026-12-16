@@ -44,6 +44,12 @@ async function flush(times = 10) {
 interface MockOptions {
   sessionUid?: string | null
   getSessionError?: unknown
+  getSessionBehavior?: (
+    attempt: number,
+  ) => Promise<{
+    data: { session: { user: { id: string; email: string } } | null }
+    error: unknown
+  }>
   profileBehavior?: (
     uid: string,
     attempt: number,
@@ -55,10 +61,15 @@ function mockClient(options: MockOptions = {}) {
   const calls: string[] = []
   let listener: ((event: string, session: unknown) => void) | null = null
   let profileAttempts = 0
+  let getSessionAttempts = 0
   const client: OrchestratorClient = {
     auth: {
       async getSession() {
         calls.push('getSession')
+        getSessionAttempts++
+        if (options.getSessionBehavior) {
+          return options.getSessionBehavior(getSessionAttempts)
+        }
         if (options.getSessionError) {
           return { data: { session: null }, error: options.getSessionError }
         }
@@ -115,6 +126,9 @@ function mockClient(options: MockOptions = {}) {
     },
     get profileAttempts() {
       return profileAttempts
+    },
+    get getSessionAttempts() {
+      return getSessionAttempts
     },
   }
 }
@@ -261,6 +275,91 @@ async function main() {
       orchestrator.getSnapshot().phase === 'signedOut' && opened.length === 0)
   }
 
+  // getSession自体の通信失敗（uid未確定）→再試行ボタンで復旧（R1指摘1）
+  {
+    const offlineError = { name: 'AuthRetryableFetchError', status: 0 }
+    const mock = mockClient({
+      getSessionBehavior: async (attempt) =>
+        attempt === 1
+          ? { data: { session: null }, error: offlineError }
+          : {
+              data: { session: { user: { id: UID_A, email: 'a@example.com' } } },
+              error: null,
+            },
+    })
+    const { orchestrator, opened } = makeOrchestrator(mock)
+    await orchestrator.start()
+    check('getSession通信失敗はuid未確定のsessionUnverified・DBを開かない',
+      orchestrator.getSnapshot().phase === 'sessionUnverified' &&
+        orchestrator.getSnapshot().uid === null && opened.length === 0)
+    await orchestrator.retryBootstrap()
+    check('uid未確定でも再試行でgetSession再実行→通常bootstrapへ接続',
+      mock.getSessionAttempts === 2 &&
+        orchestrator.getSnapshot().phase === 'readyStale' &&
+        orchestrator.getSnapshot().uid === UID_A &&
+        orchestrator.getSnapshot().userData?.profileVerified === true)
+  }
+
+  // getSession通信失敗→オンライン復帰で復旧、多重実行防止（R1指摘1）
+  {
+    const gate = deferred<{
+      data: { session: { user: { id: string; email: string } } }
+      error: null
+    }>()
+    const mock = mockClient({
+      getSessionBehavior: async (attempt) => {
+        if (attempt === 1) {
+          return {
+            data: { session: null },
+            error: { name: 'AuthRetryableFetchError', status: 0 },
+          }
+        }
+        return gate.promise
+      },
+    })
+    const { orchestrator } = makeOrchestrator(mock)
+    await orchestrator.start()
+    const onlinePromise = orchestrator.handleOnline()
+    const retryPromise = orchestrator.retryBootstrap()
+    const onlineAgainPromise = orchestrator.handleOnline()
+    await flush()
+    check('オンライン復帰と再試行の同時実行でもgetSession再実行は一度',
+      mock.getSessionAttempts === 2)
+    gate.resolve({
+      data: { session: { user: { id: UID_A, email: 'a@example.com' } } },
+      error: null,
+    })
+    await Promise.all([onlinePromise, retryPromise, onlineAgainPromise])
+    check('オンライン復帰でuid確定し通常bootstrapへ接続',
+      orchestrator.getSnapshot().phase === 'readyStale' &&
+        orchestrator.getSnapshot().uid === UID_A &&
+        orchestrator.getSnapshot().userData?.profileVerified === true)
+  }
+
+  // getSession再実行も失敗→状態維持→次回成功／セッションなし確定
+  {
+    const mock = mockClient({
+      getSessionBehavior: async (attempt) =>
+        attempt < 3
+          ? {
+              data: { session: null },
+              error: { name: 'AuthRetryableFetchError', status: 0 },
+            }
+          : { data: { session: null }, error: null },
+    })
+    const { orchestrator, opened } = makeOrchestrator(mock)
+    await orchestrator.start()
+    await orchestrator.retryBootstrap()
+    check('getSession再実行失敗でもsessionUnverifiedを維持し再試行可能',
+      orchestrator.getSnapshot().phase === 'sessionUnverified' &&
+        orchestrator.getSnapshot().error?.kind === 'OfflineError' &&
+        mock.getSessionAttempts === 2)
+    await orchestrator.handleOnline()
+    check('getSession再実行でセッションなし確定ならsignedOut・DBを開かない',
+      orchestrator.getSnapshot().phase === 'signedOut' &&
+        orchestrator.getSnapshot().uid === null && opened.length === 0)
+  }
+
   // A→B切替（AUTH-13）
   {
     const mock = mockClient({ sessionUid: UID_A })
@@ -314,6 +413,37 @@ async function main() {
     check('profiles 401は再試行せずセッション喪失としてsignedOut',
       orchestrator.getSnapshot().phase === 'signedOut' &&
         mock.profileAttempts === 1 && opened.length === 0)
+  }
+
+  // profiles 403は再試行なし・PermissionError保持・DB未オープン（R1指摘3）
+  {
+    const mock = mockClient({
+      sessionUid: UID_A,
+      profileBehavior: async () => ({ data: null, error: { status: 403 } }),
+    })
+    const { orchestrator, opened } = makeOrchestrator(mock)
+    await orchestrator.start()
+    check('profiles 403は再試行せずPermissionError保持でsignedOut・DBを開かない',
+      orchestrator.getSnapshot().phase === 'signedOut' &&
+        orchestrator.getSnapshot().error?.kind === 'PermissionError' &&
+        mock.profileAttempts === 1 && opened.length === 0)
+  }
+
+  // fatalDataErrorからログアウトできる（R1指摘2）
+  {
+    const mock = mockClient({ sessionUid: UID_A })
+    const { orchestrator } = makeOrchestrator(mock, {
+      openDb: async () => {
+        throw { name: 'VersionError' }
+      },
+    })
+    await orchestrator.start()
+    check('DBオープン失敗（VersionError）はfatalDataError',
+      orchestrator.getSnapshot().phase === 'fatalDataError')
+    await orchestrator.signOut()
+    check('fatalDataError画面のログアウト導線でsignedOutへ',
+      orchestrator.getSnapshot().phase === 'signedOut' &&
+        mock.calls.includes('signOut:local'))
   }
 
   // Aのprofiles取得中にBへ切替（BOOT-04）

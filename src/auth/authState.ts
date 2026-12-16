@@ -55,6 +55,8 @@ export const AUTH_PHASES: readonly AuthPhase[] = [
  * initialSyncing）のログアウト（BOOT-05、第3.8節）に対応するため、
  * これらから signingOut への遷移を許可した。導出定義の変更として
  * レビュー確認対象とする。
+ * E4-3 R1修正: fatalDataError画面にもログアウト導線があるため、
+ * fatalDataError→signingOut を許可し画面導線と遷移表を一致させた。
  */
 export const AUTH_PHASE_TRANSITIONS: Readonly<Record<AuthPhase, readonly AuthPhase[]>> = {
   // 起動直後: 設定不足、セッションなし、セッション復元、認証確認不能のいずれかへ
@@ -71,8 +73,8 @@ export const AUTH_PHASE_TRANSITIONS: Readonly<Record<AuthPhase, readonly AuthPha
   sessionUnverified: ['ready', 'readyStale', 'signedOut', 'authenticating', 'restoringSession', 'signingOut'],
   signingOut: ['signedOut', 'bootstrapError'],
   bootstrapError: ['booting', 'signedOut', 'restoringSession', 'signingOut'],
-  // データ破損等は自動継続しない。復旧案内からの再起動のみ
-  fatalDataError: ['booting', 'signedOut'],
+  // データ破損等は自動継続しない。復旧案内からの再起動とログアウトのみ
+  fatalDataError: ['booting', 'signedOut', 'signingOut'],
 }
 
 export function canTransitionAuthPhase(from: AuthPhase, to: AuthPhase): boolean {

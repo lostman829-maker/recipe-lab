@@ -143,6 +143,8 @@ export class AuthOrchestrator {
   private inFlight: { key: string; promise: Promise<void> } | null = null
   private subscription: { unsubscribe(): void } | null = null
   private startPromise: Promise<void> | null = null
+  /** uid未確定時のgetSession再実行（多重実行防止用）。 */
+  private sessionRetryInFlight: Promise<void> | null = null
   private signingOut = false
   /** イベント処理を直列化するキュー（コールバック内から直接処理しない）。 */
   private eventQueue: Promise<void> = Promise.resolve()
@@ -213,17 +215,76 @@ export class AuthOrchestrator {
   }
 
   private handleGetSessionError(error: unknown): void {
-    if (this.snapshot.phase !== 'booting') return
     const classified = classifyAuthError(error)
     if (classified.kind === 'SessionExpiredError') {
       // リフレッシュトークン無効等: Dexieと下書きは残しログイン画面へ
-      // （AUTH-10）。DBは開かない。
-      this.setSnapshot({ phase: 'signedOut', uid: null, userData: null, error: classified })
-    } else if (classified.kind === 'OfflineError' || !this.isOnline()) {
-      this.setSnapshot({ phase: 'sessionUnverified', error: classified })
-    } else {
-      this.setSnapshot({ phase: 'bootstrapError', error: classified })
+      // （AUTH-10）。DBは開かない。再実行時も同様に確定させる。
+      this.setSnapshot({
+        phase: 'signedOut',
+        uid: null,
+        email: null,
+        userData: null,
+        error: classified,
+      })
+      return
     }
+    if (this.snapshot.phase === 'booting') {
+      if (classified.kind === 'OfflineError' || !this.isOnline()) {
+        this.setSnapshot({ phase: 'sessionUnverified', error: classified })
+      } else {
+        this.setSnapshot({ phase: 'bootstrapError', error: classified })
+      }
+      return
+    }
+    if (
+      this.snapshot.phase === 'sessionUnverified' ||
+      this.snapshot.phase === 'bootstrapError'
+    ) {
+      // 再実行も失敗した場合は現在のエラー状態を維持し、再試行導線を
+      // 残す（エラー状態同士の遷移を新たに増やさない）。
+      this.setSnapshot({ error: classified })
+    }
+  }
+
+  /**
+   * getSession自体の通信失敗でuid未確定のまま sessionUnverified /
+   * bootstrapError になった場合の復旧経路。再試行ボタンとオンライン
+   * 復帰の両方からここへ接続する。多重実行は1回に束ね、成功後は
+   * 通常の handleSession → bootstrap へ接続する。
+   */
+  private retryGetSession(): Promise<void> {
+    if (this.sessionRetryInFlight) return this.sessionRetryInFlight
+    const generation = this.initGeneration
+    const promise = (async () => {
+      let session: SessionLike = null
+      try {
+        const result = await this.client.auth.getSession()
+        if (result.error) throw result.error
+        session = result.data.session
+      } catch (error) {
+        if (generation !== this.initGeneration || this.signingOut) return
+        this.handleGetSessionError(error)
+        return
+      }
+      // 再実行中にログイン・切替・ログアウト等で世代が進んだ場合は、
+      // 古い結果で現在の状態を上書きしない。
+      if (generation !== this.initGeneration || this.signingOut) return
+      if (!session) {
+        this.setSnapshot({
+          phase: 'signedOut',
+          uid: null,
+          email: null,
+          userData: null,
+          error: null,
+        })
+        return
+      }
+      await this.handleSession(session)
+    })().finally(() => {
+      if (this.sessionRetryInFlight === promise) this.sessionRetryInFlight = null
+    })
+    this.sessionRetryInFlight = promise
+    return promise
   }
 
   private enqueueEvent(event: string, session: SessionLike): void {
@@ -502,11 +563,18 @@ export class AuthOrchestrator {
     return result
   }
 
-  /** bootstrapErrorからの手動再試行（手順5からやり直し）。 */
+  /**
+   * bootstrapError / sessionUnverified からの手動再試行。
+   * uid確定済みなら手順5からやり直し、uid未確定（getSession自体の
+   * 失敗）ならgetSessionを再実行する。
+   */
   async retryBootstrap(): Promise<void> {
-    const uid = this.snapshot.uid
-    if (!uid) return
     if (this.snapshot.phase !== 'bootstrapError' && this.snapshot.phase !== 'sessionUnverified') {
+      return
+    }
+    const uid = this.snapshot.uid
+    if (!uid) {
+      await this.retryGetSession()
       return
     }
     this.inFlight = null
@@ -516,7 +584,13 @@ export class AuthOrchestrator {
   /** オンライン復帰時の認証確認（第4.5節手順7）。 */
   async handleOnline(): Promise<void> {
     const { uid, userData, phase } = this.snapshot
-    if (!uid) return
+    if (!uid) {
+      // getSession自体の失敗でuid未確定の場合も、復帰で再実行する。
+      if (phase === 'sessionUnverified') {
+        await this.retryGetSession()
+      }
+      return
+    }
     if (userData && !userData.profileVerified) {
       await this.bootstrap(uid, this.snapshot.email, { reuseDb: true })
     } else if (phase === 'sessionUnverified') {
