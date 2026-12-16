@@ -10,6 +10,8 @@ import { RecordList } from './pages/RecordList'
 import { RecordForm } from './pages/RecordForm'
 import { RecordDetail } from './pages/RecordDetail'
 import { Settings } from './pages/Settings'
+import { getSupabaseClient } from './data/supabase'
+import { CONFIG_ERROR_MESSAGE } from './auth/authState'
 
 const TABS: { name: TabName; label: string; icon: string; view: View }[] = [
   { name: 'home', label: 'Home', icon: '⌂', view: { name: 'home' } },
@@ -112,6 +114,19 @@ function Shell() {
 }
 
 export default function App() {
+  // E4-1: 設定不足時はモック画面へフォールバックせず設定エラーを表示する
+  // （AUTH-16）。認証ゲート全体（ログイン画面等）は E4-2〜E4-3 で接続する。
+  const supabase = getSupabaseClient()
+  if (supabase.status === 'configError') {
+    return (
+      <div className="app-shell">
+        <main className="main">
+          <h1 className="page-title">レシピ研究所</h1>
+          <p role="alert">{CONFIG_ERROR_MESSAGE}</p>
+        </main>
+      </div>
+    )
+  }
   return (
     <StoreProvider>
       <Shell />
