@@ -4,7 +4,9 @@
 // 使い方: node scripts/e4-auth-checks.mjs
 
 import {
+  AUTH_PHASES,
   AUTH_PHASE_TRANSITIONS,
+  classifiedAuthError,
   canTransitionAuthPhase,
   classifyAuthError,
   GENERIC_CREDENTIAL_ERROR_MESSAGE,
@@ -78,23 +80,72 @@ check('storageKey 専用キー', AUTH_STORAGE_KEY === 'recipe-lab-auth-v1' && SU
   check('生成時に固定オプションが渡る', opts.auth === SUPABASE_AUTH_OPTIONS)
 }
 
-// --- 認証状態機械 ---
-const phases = Object.keys(AUTH_PHASE_TRANSITIONS) as AuthPhase[]
-check('状態は13種', phases.length === 13)
-check('全遷移先が定義済み状態', phases.every((p) => AUTH_PHASE_TRANSITIONS[p].every((t) => phases.includes(t))))
-check('同一状態への遷移は許可', phases.every((p) => canTransitionAuthPhase(p, p)))
-check('booting→configError 可', canTransitionAuthPhase('booting', 'configError'))
-check('booting→signedOut 可', canTransitionAuthPhase('booting', 'signedOut'))
-check('signedOut→authenticating 可', canTransitionAuthPhase('signedOut', 'authenticating'))
-check('authenticating→restoringSession 可', canTransitionAuthPhase('authenticating', 'restoringSession'))
-check('restoringSession→openingDatabase 可', canTransitionAuthPhase('restoringSession', 'openingDatabase'))
-check('openingDatabase→initialSyncing 可', canTransitionAuthPhase('openingDatabase', 'initialSyncing'))
-check('initialSyncing→ready 可', canTransitionAuthPhase('initialSyncing', 'ready'))
-check('ready→signingOut 可', canTransitionAuthPhase('ready', 'signingOut'))
-check('signingOut→signedOut 可', canTransitionAuthPhase('signingOut', 'signedOut'))
-check('configError→ready 不可', !canTransitionAuthPhase('configError', 'ready'))
+// --- 認証状態機械（詳細設計 v1.5.1 第4.3節の13状態） ---
+// 第4.3節は状態一覧のみで遷移表を規定していない。遷移は第4.4節・
+// 第4.4.1節・第4.5節・第4.6節から導出した実装定義であり、ここでは
+// 期待遷移表をテスト側に独立に書き、13×13=169通り全てを機械照合
+// する。実装側の表だけを変えると不一致で検出される。
+const EXPECTED_TRANSITIONS: Record<AuthPhase, readonly AuthPhase[]> = {
+  booting: ['configError', 'signedOut', 'restoringSession', 'sessionUnverified', 'bootstrapError'],
+  configError: ['booting'],
+  signedOut: ['authenticating', 'restoringSession', 'configError'],
+  authenticating: ['signedOut', 'restoringSession', 'sessionUnverified', 'bootstrapError'],
+  restoringSession: ['openingDatabase', 'signedOut', 'sessionUnverified', 'bootstrapError'],
+  openingDatabase: ['initialSyncing', 'readyStale', 'signedOut', 'bootstrapError', 'fatalDataError'],
+  initialSyncing: ['ready', 'readyStale', 'signedOut', 'bootstrapError', 'fatalDataError'],
+  ready: ['readyStale', 'sessionUnverified', 'signingOut', 'signedOut', 'restoringSession'],
+  readyStale: ['ready', 'initialSyncing', 'sessionUnverified', 'signingOut', 'signedOut', 'restoringSession'],
+  sessionUnverified: ['ready', 'readyStale', 'signedOut', 'authenticating', 'restoringSession', 'signingOut'],
+  signingOut: ['signedOut', 'bootstrapError'],
+  bootstrapError: ['booting', 'signedOut', 'restoringSession', 'signingOut'],
+  fatalDataError: ['booting', 'signedOut'],
+}
+check('状態は13種', AUTH_PHASES.length === 13 && Object.keys(AUTH_PHASE_TRANSITIONS).length === 13)
+check(
+  '状態一覧が第4.3節の13状態と一致',
+  [...AUTH_PHASES].sort().join(',') ===
+    [
+      'authenticating', 'booting', 'bootstrapError', 'configError', 'fatalDataError',
+      'initialSyncing', 'openingDatabase', 'ready', 'readyStale', 'restoringSession',
+      'sessionUnverified', 'signedOut', 'signingOut',
+    ].join(','),
+)
+{
+  let mismatches = 0
+  for (const from of AUTH_PHASES) {
+    for (const to of AUTH_PHASES) {
+      const expected = from === to || EXPECTED_TRANSITIONS[from].includes(to)
+      if (canTransitionAuthPhase(from, to) !== expected) {
+        mismatches++
+        console.error(`FAIL: 遷移 ${from} -> ${to} expected=${expected}`)
+      }
+    }
+  }
+  check('13×13全遷移が期待表と機械照合で一致', mismatches === 0)
+}
+// 重点ケース（許可）
+check('readyStale→initialSyncing 可（手動再同期）', canTransitionAuthPhase('readyStale', 'initialSyncing'))
+check('readyStale→ready 可', canTransitionAuthPhase('readyStale', 'ready'))
+check('sessionUnverified→restoringSession 可（通信回復後の再確認）', canTransitionAuthPhase('sessionUnverified', 'restoringSession'))
+check('sessionUnverified→ready 可', canTransitionAuthPhase('sessionUnverified', 'ready'))
+check('sessionUnverified→readyStale 可', canTransitionAuthPhase('sessionUnverified', 'readyStale'))
+check('sessionUnverified→signedOut 可（セッション喪失確定）', canTransitionAuthPhase('sessionUnverified', 'signedOut'))
+check('sessionUnverified→authenticating 可（再ログイン）', canTransitionAuthPhase('sessionUnverified', 'authenticating'))
+check('sessionUnverified→signingOut 可', canTransitionAuthPhase('sessionUnverified', 'signingOut'))
+check('bootstrapError→restoringSession 可（再試行ボタンでprofiles取得から）', canTransitionAuthPhase('bootstrapError', 'restoringSession'))
+check('bootstrapError→booting 可（再読み込み）', canTransitionAuthPhase('bootstrapError', 'booting'))
+check('bootstrapError→signingOut 可（ログアウト導線）', canTransitionAuthPhase('bootstrapError', 'signingOut'))
+check('bootstrapError→signedOut 可', canTransitionAuthPhase('bootstrapError', 'signedOut'))
+// 重点ケース（禁止）
 check('signedOut→ready 不可（初期化を飛ばせない）', !canTransitionAuthPhase('signedOut', 'ready'))
 check('fatalDataError→ready 不可（自動継続しない）', !canTransitionAuthPhase('fatalDataError', 'ready'))
+check('configError→ready 不可', !canTransitionAuthPhase('configError', 'ready'))
+check('sessionUnverified→openingDatabase 不可（認証確認前にDBを開かない）', !canTransitionAuthPhase('sessionUnverified', 'openingDatabase'))
+check('sessionUnverified→initialSyncing 不可', !canTransitionAuthPhase('sessionUnverified', 'initialSyncing'))
+check('bootstrapError→ready 不可（再試行経路を飛ばせない）', !canTransitionAuthPhase('bootstrapError', 'ready'))
+check('bootstrapError→openingDatabase 不可（profiles確認前にDBを開かない）', !canTransitionAuthPhase('bootstrapError', 'openingDatabase'))
+check('fatalDataError→initialSyncing 不可', !canTransitionAuthPhase('fatalDataError', 'initialSyncing'))
+check('signedOut→openingDatabase 不可（Dexieを開かない）', !canTransitionAuthPhase('signedOut', 'openingDatabase'))
 
 // --- エラー分類・表示文言 ---
 {
@@ -105,7 +156,54 @@ check('fatalDataError→ready 不可（自動継続しない）', !canTransition
   check('429のみでもレート制限', classifyAuthError({ status: 429 }).kind === 'AuthRateLimitError')
   check('セッション欠落は期限切れ扱い', classifyAuthError({ name: 'AuthSessionMissingError' }).kind === 'SessionExpiredError')
   check('refresh token 無効は期限切れ扱い', classifyAuthError({ code: 'refresh_token_not_found' }).kind === 'SessionExpiredError')
-  check('fetch失敗はオフライン扱い', classifyAuthError(new TypeError('Failed to fetch')).kind === 'OfflineError')
+  // 指摘①: TypeError を一律 OfflineError にしない
+  check('根拠のないTypeErrorはUnknownError', classifyAuthError(new TypeError('Failed to fetch')).kind === 'UnknownError')
+  check('プログラミング起因のTypeErrorもUnknownError', classifyAuthError(new TypeError('x is not a function')).kind === 'UnknownError')
+  check(
+    'AuthRetryableFetchError status 0 はfetch失敗でOfflineError',
+    classifyAuthError({ name: 'AuthRetryableFetchError', status: 0 }).kind === 'OfflineError',
+  )
+  check(
+    'AuthRetryableFetchError 503 はサーバー失敗でSessionUnverified',
+    classifyAuthError({ name: 'AuthRetryableFetchError', status: 503 }).kind === 'SessionUnverified',
+  )
+  {
+    const nav = globalThis as { navigator?: unknown }
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    Object.defineProperty(globalThis, 'navigator', { value: { onLine: false }, configurable: true })
+    check(
+      'ブラウザがオフライン明示時のTypeErrorはOfflineError',
+      classifyAuthError(new TypeError('Failed to fetch')).kind === 'OfflineError',
+    )
+    if (original) Object.defineProperty(globalThis, 'navigator', original)
+    else delete nav.navigator
+  }
+  // 第9.1節17分類の分岐照合
+  check('403はPermissionError', classifyAuthError({ status: 403 }).kind === 'PermissionError')
+  check('42501はPermissionError', classifyAuthError({ code: '42501' }).kind === 'PermissionError')
+  check('VersionErrorはStorageError', classifyAuthError({ name: 'VersionError' }).kind === 'StorageError')
+  check('QuotaExceededErrorはStorageError', classifyAuthError({ name: 'QuotaExceededError' }).kind === 'StorageError')
+  check('validation_failedはAuthInputError', classifyAuthError({ code: 'validation_failed' }).kind === 'AuthInputError')
+  for (const kind of [
+    'ConfigurationError', 'ProfileBootstrapError', 'MasterDataError', 'SyncRpcError',
+    'SyncApplyError', 'SyncAbortedError', 'SessionAbortedError',
+    'IdempotencyConflictError', 'PermissionError', 'StorageError', 'SessionUnverified',
+  ] as const) {
+    check(`エラー名 ${kind} は同分類`, classifyAuthError({ name: kind }).kind === kind)
+  }
+  {
+    const kinds = [
+      'ConfigurationError', 'AuthInputError', 'AuthCredentialError', 'AuthRateLimitError',
+      'SessionExpiredError', 'SessionUnverified', 'OfflineError', 'ProfileBootstrapError',
+      'MasterDataError', 'SyncRpcError', 'SyncApplyError', 'SyncAbortedError',
+      'SessionAbortedError', 'IdempotencyConflictError', 'PermissionError', 'StorageError',
+      'UnknownError',
+    ] as const
+    check('17分類すべてに固定文言がある（中断系のみ空）', kinds.length === 17 && kinds.every((k) => {
+      const c = classifiedAuthError(k)
+      return k === 'SyncAbortedError' || k === 'SessionAbortedError' ? c.message === '' : c.message.length > 0
+    }))
+  }
   check('未知エラーは UnknownError', classifyAuthError(new Error('boom')).kind === 'UnknownError')
   check('nullでも落ちない', classifyAuthError(null).kind === 'UnknownError')
   check('設定エラーメッセージ', CONFIG_ERROR_MESSAGE === 'アプリが設定されていません。')

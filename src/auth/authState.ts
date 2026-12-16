@@ -26,8 +26,29 @@ export type AuthPhase =
   | 'bootstrapError'
   | 'fatalDataError'
 
+export const AUTH_PHASES: readonly AuthPhase[] = [
+  'booting',
+  'configError',
+  'signedOut',
+  'authenticating',
+  'restoringSession',
+  'openingDatabase',
+  'initialSyncing',
+  'ready',
+  'readyStale',
+  'sessionUnverified',
+  'signingOut',
+  'bootstrapError',
+  'fatalDataError',
+]
+
 /**
- * 許可する状態遷移。AuthOrchestrator（E4-3）はこの表の範囲で状態を
+ * 許可する状態遷移。詳細設計 v1.5.1 第4.3節は13状態の一覧のみで
+ * 遷移表自体は規定していないため、本表は第4.4節（統一初期化
+ * シーケンス）・第4.4.1節（profiles再試行）・第4.5節（復元時の
+ * 分岐、オフライン読み取り専用）・第4.6節（Authイベント）から
+ * 導出した実装側の遷移定義である。設計にない遷移を足す場合は
+ * 設計変更として扱う。AuthOrchestrator（E4-3）はこの表の範囲で状態を
  * 進める。表にない遷移は設計上の想定外として扱い、単体テストで検出する。
  * 同一状態への遷移（再描画・再試行の開始など）は常に許可する。
  */
@@ -136,7 +157,9 @@ function asErrorLike(error: unknown): ErrorLike {
  *   正否を漏らさない再試行案内にする。
  * - 認証情報エラー（invalid_credentials 等）は未登録メールと
  *   誤パスワードを区別できない汎用メッセージにする。
- * - fetch 失敗などの通信エラーは OfflineError とする。
+ * - 通信エラーは、fetch 失敗と判定できる根拠がある場合のみ
+ *   OfflineError とし、サーバー 5xx は SessionUnverified とする。
+ *   根拠のない TypeError は UnknownError とする（誤判定回避）。
  * - それ以外は UnknownError とし、生の例外を表示しない。
  */
 export function classifyAuthError(error: unknown): ClassifiedAuthError {
@@ -180,14 +203,58 @@ export function classifyAuthError(error: unknown): ClassifiedAuthError {
     return classifiedAuthError('AuthInputError')
   }
 
-  // fetch のネットワーク失敗（TypeError: Failed to fetch 等）。
-  // メッセージ本文には依存せず、エラー名で判定する。
-  if (nameText === 'TypeError' || nameText === 'AuthRetryableFetchError') {
+  // 通信失敗の判定（指摘①対応）。TypeError はプログラミングエラー
+  // でも発生するため、名前だけでは OfflineError としない。
+  // 根拠のある場合のみオフライン／通信失敗として扱う:
+  // - AuthRetryableFetchError は supabase-js (auth-js) が fetch 自体の
+  //   失敗時に status 0、サーバー／ゲートウェイの 5xx 応答時にその
+  //   ステータスで生成する専用エラーである。status 0 は fetch 失敗
+  //   （第9.1節 OfflineError の「fetch失敗」）に一致する。5xx は
+  //   サーバー側の失敗でありオフラインではないため、認証確認が
+  //   できない SessionUnverified とする。
+  // - 素の TypeError は、ブラウザがオフラインを明示している
+  //   (navigator.onLine === false) 場合に限り、fetch 失敗の傍証と
+  //   して OfflineError とする。それ以外は誤判定を避けて
+  //   UnknownError とする。メッセージ本文には依存しない。
+  if (nameText === 'AuthRetryableFetchError') {
+    if (statusNum === 0) return classifiedAuthError('OfflineError')
+    if (statusNum !== undefined && statusNum >= 500) {
+      return classifiedAuthError('SessionUnverified')
+    }
+    return classifiedAuthError('SessionUnverified')
+  }
+  if (
+    nameText === 'TypeError' &&
+    typeof navigator !== 'undefined' &&
+    navigator.onLine === false
+  ) {
     return classifiedAuthError('OfflineError')
   }
 
-  if (nameText === 'SyncAbortedError') return classifiedAuthError('SyncAbortedError')
-  if (nameText === 'SessionAbortedError') return classifiedAuthError('SessionAbortedError')
+  // 第9.1節の残りの分類。発生箇所が分類を確定できる場合は
+  // classifiedAuthError(kind) を直接使うのが正であり、ここでは
+  // エラー名・コード・ステータスから一意に決まるものだけを拾う。
+  if (statusNum === 403 || codeText === '42501') {
+    return classifiedAuthError('PermissionError')
+  }
+  if (nameText === 'VersionError' || nameText === 'QuotaExceededError') {
+    return classifiedAuthError('StorageError')
+  }
+  const kindByName: Partial<Record<string, AuthErrorKind>> = {
+    ConfigurationError: 'ConfigurationError',
+    ProfileBootstrapError: 'ProfileBootstrapError',
+    MasterDataError: 'MasterDataError',
+    SyncRpcError: 'SyncRpcError',
+    SyncApplyError: 'SyncApplyError',
+    SyncAbortedError: 'SyncAbortedError',
+    SessionAbortedError: 'SessionAbortedError',
+    IdempotencyConflictError: 'IdempotencyConflictError',
+    PermissionError: 'PermissionError',
+    StorageError: 'StorageError',
+    SessionUnverified: 'SessionUnverified',
+  }
+  const byName = kindByName[nameText]
+  if (byName) return classifiedAuthError(byName)
 
   return classifiedAuthError('UnknownError')
 }
