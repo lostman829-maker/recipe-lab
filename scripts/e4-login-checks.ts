@@ -45,6 +45,22 @@ const BASE = 'https://lostman829-maker.github.io/recipe-lab/'
   check('type単独は保持（token_hashと組み合わさる場合のみ除去）', !r.changed && r.url === '/recipe-lab/?type=app&section=top')
 }
 {
+  // 承認済み推奨案: token_hashがURLのどこかにあれば、Query/Fragmentに
+  // 分かれていてもtypeを除去する
+  const r1 = cleanUrlAuthParams(`${BASE}?token_hash=abc&section=top#type=email`)
+  check('Queryにtoken_hash+Fragmentにtypeでもtype除去', r1.url === '/recipe-lab/?section=top' && r1.hasAuthParams)
+  const r2 = cleanUrlAuthParams(`${BASE}?type=email&section=top#token_hash=abc`)
+  check('Fragmentにtoken_hash+Queryにtypeでもtype除去', r2.url === '/recipe-lab/?section=top' && r2.hasAuthParams)
+  const r3 = cleanUrlAuthParams(`${BASE}?type=email&section=top#/recipes?token_hash=abc`)
+  check('ルーター形式Fragmentにtoken_hash+Queryにtypeでもtype除去', r3.url === '/recipe-lab/?section=top#/recipes')
+  const r4 = cleanUrlAuthParams(`${BASE}?token_hash=abc#/recipes?type=email&section=top`)
+  check('Queryにtoken_hash+ルーター形式Fragmentにtypeでもtype除去', r4.url === '/recipe-lab/#/recipes?section=top')
+  const r5 = cleanUrlAuthParams(`${BASE}#type=email&section=top`)
+  check('Fragmentのtype単独は保持', !r5.changed && r5.url === '/recipe-lab/#type=email&section=top')
+  const r6 = cleanUrlAuthParams(`${BASE}?type=email&section=top#/recipes`)
+  check('token_hashなし（ルーターhashのみ）ならtype保持', !r6.changed)
+}
+{
   const r = cleanUrlAuthParams(`${BASE}?token_hash=abc&token_hash=def&type=email&type=magiclink`)
   check('UI-E4-10 重複した認証パラメータをすべて除去', r.url === '/recipe-lab/')
 }
@@ -98,9 +114,16 @@ const BASE = 'https://lostman829-maker.github.io/recipe-lab/'
   check('パラメータ名の大文字小文字は区別（保持）', !r3.changed)
 }
 {
-  // 無関係segmentの順序と文字列表現の維持
+  // QueryはURL.searchParamsで処理（設計第3.6.4節）。無関係クエリの
+  // 値・順序・重複は保持し、除去時の再構築で表現が正規化される場合がある
   const r = cleanUrlAuthParams(`${BASE}?b=2&access_token=x&a=%E3%81%82`)
-  check('UI-E4-17 無関係クエリの順序・表現維持', r.url === '/recipe-lab/?b=2&a=%E3%81%82')
+  check('UI-E4-17 無関係クエリの順序・値維持', r.url === '/recipe-lab/?b=2&a=%E3%81%82')
+  const rDup = cleanUrlAuthParams(`${BASE}?a=1&code=c&a=2`)
+  check('無関係クエリの重複と順序を保持', rDup.url === '/recipe-lab/?a=1&a=2')
+  const rNorm = cleanUrlAuthParams(`${BASE}?flag&access_token=x`)
+  check('除去時の再構築で値なしキーはkey=に正規化（承認済み）', rNorm.url === '/recipe-lab/?flag=')
+  const rNoChange = cleanUrlAuthParams(`${BASE}?flag&section=top`)
+  check('除去対象がなければ正規化もせずURL不変', !rNoChange.changed && rNoChange.url === '/recipe-lab/?flag&section=top')
 }
 {
   // replaceStateは1回だけ、除去対象がなければ呼ばない
@@ -244,7 +267,13 @@ async function main() {
 
   const app = readFileSync(path.join(srcDir, 'App.tsx'), 'utf8')
   check('AUTH-01 未認証時はLoginPageのみ（モックStoreProvider不使用）', app.includes('LoginPage') && !app.includes('StoreProvider'))
-  check('UI-E4-18 URL除去を認証処理より前に実行', app.indexOf('removeUrlAuthParams') < app.indexOf('getSupabaseClient()'))
+  check('UI-E4-18 URL除去はReact描画中（App内）で行わない', !app.includes('removeUrlAuthParams'))
+  const main = readFileSync(path.join(srcDir, 'main.tsx'), 'utf8')
+  check(
+    'UI-E4-18 URL除去を起動前（描画・クライアント生成より前）に実行',
+    main.indexOf('removeUrlAuthParams()') !== -1 &&
+      main.indexOf('removeUrlAuthParams()') < main.indexOf('.render('),
+  )
 
   console.log(`e4-login-checks: ${passed} passed, ${failed} failed`)
   if (failed > 0) process.exit(1)
