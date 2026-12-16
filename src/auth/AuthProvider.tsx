@@ -1,14 +1,23 @@
-// レシピ研究所 E4-2: AuthProvider（ログイン操作の集約）
-// 正は承認済み詳細設計 v1.5.1 第2.3節・第3.6.2節、実装準備計画 v1.7 E4-2。
-// E4-2 の範囲はログイン操作の集約まで。セッション復元・Authイベント購読・
-// 初期化シーケンス・ログアウト・ユーザー切替は E4-3 の範囲であり、
-// ここでは実装しない。
+// レシピ研究所 E4-3: AuthProvider（AuthOrchestratorのReact接続）
+// 正は承認済み詳細設計 v1.5.1 第4.4節・第4.6節、実装準備計画 v1.7 E4-3。
+// 認証操作の本体は authOrchestrator.ts に集約し、ここでは生成・購読・
+// オンライン復帰イベントの配線だけを行う。LoginPage等の画面は
+// supabase.auth を直接呼ばない（AUTH-20）。
 
-import { useCallback, useRef, useState, type ReactNode } from 'react'
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { classifiedAuthError, type ClassifiedAuthError } from './authState'
-import { performSignIn, type SignInResult } from './signIn'
-import { AuthContext, type LoginPhase } from './authContext'
+import {
+  AuthOrchestrator,
+  type OrchestratorClient,
+} from './authOrchestrator'
+import { AuthContext, type AuthContextValue } from './authContext'
 
 export function AuthProvider({
   client,
@@ -17,33 +26,54 @@ export function AuthProvider({
   client: SupabaseClient
   children: ReactNode
 }) {
-  const [phase, setPhase] = useState<LoginPhase>('signedOut')
-  const [error, setError] = useState<ClassifiedAuthError | null>(null)
-  const inFlight = useRef(false)
-
-  const signIn = useCallback(
-    async (email: string, password: string): Promise<SignInResult> => {
-      if (inFlight.current) {
-        return { status: 'error', error: classifiedAuthError('UnknownError') }
-      }
-      inFlight.current = true
-      setPhase('authenticating')
-      setError(null)
-      try {
-        const result = await performSignIn(client, email, password)
-        if (result.status === 'success') {
-          setPhase('signedIn')
-        } else {
-          setPhase('signedOut')
-          setError(result.error)
-        }
-        return result
-      } finally {
-        inFlight.current = false
-      }
-    },
-    [client],
+  const [orchestrator] = useState(
+    () =>
+      new AuthOrchestrator({
+        client: client as unknown as OrchestratorClient,
+      }),
+  )
+  const snapshot = useSyncExternalStore(
+    orchestrator.subscribe,
+    orchestrator.getSnapshot,
+    orchestrator.getSnapshot,
   )
 
-  return <AuthContext.Provider value={{ phase, error, signIn }}>{children}</AuthContext.Provider>
+  useEffect(() => {
+    // StrictModeの二重EffectでもOrchestrator側で多重初期化を防ぐ。
+    void orchestrator.start()
+    const onOnline = () => {
+      void orchestrator.handleOnline()
+    }
+    window.addEventListener('online', onOnline)
+    return () => {
+      window.removeEventListener('online', onOnline)
+      orchestrator.stop()
+    }
+  }, [orchestrator])
+
+  const signIn = useCallback(
+    (email: string, password: string) => orchestrator.signIn(email, password),
+    [orchestrator],
+  )
+  const signOut = useCallback(() => orchestrator.signOut(), [orchestrator])
+  const retryBootstrap = useCallback(
+    () => orchestrator.retryBootstrap(),
+    [orchestrator],
+  )
+
+  const value = useMemo<AuthContextValue>(
+    () => ({
+      phase: snapshot.phase,
+      uid: snapshot.uid,
+      email: snapshot.email,
+      error: snapshot.error,
+      userData: snapshot.userData,
+      signIn,
+      signOut,
+      retryBootstrap,
+    }),
+    [snapshot, signIn, signOut, retryBootstrap],
+  )
+
+  return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
 }

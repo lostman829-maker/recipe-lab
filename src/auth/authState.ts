@@ -51,6 +51,10 @@ export const AUTH_PHASES: readonly AuthPhase[] = [
  * 設計変更として扱う。AuthOrchestrator（E4-3）はこの表の範囲で状態を
  * 進める。表にない遷移は設計上の想定外として扱い、単体テストで検出する。
  * 同一状態への遷移（再描画・再試行の開始など）は常に許可する。
+ * E4-3追加: 初期化中（restoringSession／openingDatabase／
+ * initialSyncing）のログアウト（BOOT-05、第3.8節）に対応するため、
+ * これらから signingOut への遷移を許可した。導出定義の変更として
+ * レビュー確認対象とする。
  */
 export const AUTH_PHASE_TRANSITIONS: Readonly<Record<AuthPhase, readonly AuthPhase[]>> = {
   // 起動直後: 設定不足、セッションなし、セッション復元、認証確認不能のいずれかへ
@@ -59,9 +63,9 @@ export const AUTH_PHASE_TRANSITIONS: Readonly<Record<AuthPhase, readonly AuthPha
   configError: ['booting'],
   signedOut: ['authenticating', 'restoringSession', 'configError'],
   authenticating: ['signedOut', 'restoringSession', 'sessionUnverified', 'bootstrapError'],
-  restoringSession: ['openingDatabase', 'signedOut', 'sessionUnverified', 'bootstrapError'],
-  openingDatabase: ['initialSyncing', 'readyStale', 'signedOut', 'bootstrapError', 'fatalDataError'],
-  initialSyncing: ['ready', 'readyStale', 'signedOut', 'bootstrapError', 'fatalDataError'],
+  restoringSession: ['openingDatabase', 'signedOut', 'sessionUnverified', 'bootstrapError', 'signingOut'],
+  openingDatabase: ['initialSyncing', 'readyStale', 'signedOut', 'bootstrapError', 'fatalDataError', 'signingOut'],
+  initialSyncing: ['ready', 'readyStale', 'signedOut', 'bootstrapError', 'fatalDataError', 'signingOut'],
   ready: ['readyStale', 'sessionUnverified', 'signingOut', 'signedOut', 'restoringSession'],
   readyStale: ['ready', 'initialSyncing', 'sessionUnverified', 'signingOut', 'signedOut', 'restoringSession'],
   sessionUnverified: ['ready', 'readyStale', 'signedOut', 'authenticating', 'restoringSession', 'signingOut'],

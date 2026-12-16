@@ -1,20 +1,19 @@
-// レシピ研究所 E4-2: 認証コンテキスト（型とフック）
+// レシピ研究所 E4-3: 認証コンテキスト（型とフック）
+// 状態は詳細設計第4.3節の初期化状態機械（AuthPhase）へ接続済み。
 import { createContext, useContext } from 'react'
-import type { ClassifiedAuthError } from './authState'
+import type { AuthPhase, ClassifiedAuthError } from './authState'
+import type { UserData } from './authOrchestrator'
 import type { SignInResult } from './signIn'
 
-/**
- * E4-2 時点のログイン状態。E4-3 で詳細設計第4.3節の初期化状態機械
- * （authState.ts の AuthPhase）へ接続する。
- * signedIn は「認証成功・初期化は次工程」を表す一時状態であり、
- * 業務画面はまだ表示しない。
- */
-export type LoginPhase = 'signedOut' | 'authenticating' | 'signedIn'
-
 export interface AuthContextValue {
-  phase: LoginPhase
+  phase: AuthPhase
+  uid: string | null
+  email: string | null
   error: ClassifiedAuthError | null
+  userData: UserData | null
   signIn: (email: string, password: string) => Promise<SignInResult>
+  signOut: () => Promise<void>
+  retryBootstrap: () => Promise<void>
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null)
