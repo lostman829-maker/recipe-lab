@@ -586,7 +586,9 @@ export class AuthOrchestrator {
     const { uid, userData, phase } = this.snapshot
     if (!uid) {
       // getSession自体の失敗でuid未確定の場合も、復帰で再実行する。
-      if (phase === 'sessionUnverified') {
+      // sessionUnverified（オフライン）とbootstrapError（オンライン時の
+      // 5xx等）の両方が対象。再試行ボタン（retryBootstrap）と同じ条件。
+      if (phase === 'sessionUnverified' || phase === 'bootstrapError') {
         await this.retryGetSession()
       }
       return

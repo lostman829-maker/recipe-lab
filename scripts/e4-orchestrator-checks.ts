@@ -360,6 +360,50 @@ async function main() {
         orchestrator.getSnapshot().uid === null && opened.length === 0)
   }
 
+  // getSession 5xx失敗（uid未確定・bootstrapError）→オンライン復帰で
+  // 再実行：失敗時は状態維持、成功時は通常bootstrap、多重実行防止
+  // （R2継続指摘1）
+  {
+    const gate = deferred<{
+      data: { session: { user: { id: string; email: string } } }
+      error: null
+    }>()
+    const serverError = { name: 'AuthRetryableFetchError', status: 503 }
+    const mock = mockClient({
+      getSessionBehavior: async (attempt) => {
+        if (attempt <= 2) {
+          return { data: { session: null }, error: serverError }
+        }
+        return gate.promise
+      },
+    })
+    const { orchestrator, opened } = makeOrchestrator(mock)
+    await orchestrator.start()
+    check('getSession 5xx失敗はuid未確定のbootstrapError・DBを開かない',
+      orchestrator.getSnapshot().phase === 'bootstrapError' &&
+        orchestrator.getSnapshot().uid === null && opened.length === 0)
+    await orchestrator.handleOnline()
+    check('uid未確定bootstrapErrorでもオンライン復帰でgetSession再実行・失敗時は状態維持',
+      mock.getSessionAttempts === 2 &&
+        orchestrator.getSnapshot().phase === 'bootstrapError' &&
+        orchestrator.getSnapshot().uid === null && opened.length === 0)
+    const onlinePromise = orchestrator.handleOnline()
+    const retryPromise = orchestrator.retryBootstrap()
+    const onlineAgainPromise = orchestrator.handleOnline()
+    await flush()
+    check('uid未確定bootstrapErrorのオンライン復帰・再試行同時実行でも再実行は一度',
+      mock.getSessionAttempts === 3)
+    gate.resolve({
+      data: { session: { user: { id: UID_A, email: 'a@example.com' } } },
+      error: null,
+    })
+    await Promise.all([onlinePromise, retryPromise, onlineAgainPromise])
+    check('uid未確定bootstrapErrorのオンライン復帰成功で通常bootstrapへ接続',
+      orchestrator.getSnapshot().phase === 'readyStale' &&
+        orchestrator.getSnapshot().uid === UID_A &&
+        orchestrator.getSnapshot().userData?.profileVerified === true)
+  }
+
   // A→B切替（AUTH-13）
   {
     const mock = mockClient({ sessionUid: UID_A })
