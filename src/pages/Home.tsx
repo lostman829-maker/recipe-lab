@@ -48,7 +48,7 @@ function RecipeCard({ recipe, showCookingCount }: { recipe: HomeRecipe; showCook
 }
 
 export function Home() {
-  const { phase, retrySync, signOut } = useAuth()
+  const { phase, retrySync, signOut, online } = useAuth()
   const userData = useUserData()
   const { repository, syncController, profile, readOnly, dataStatus } = userData
 
@@ -70,7 +70,11 @@ export function Home() {
   const masterFailed = dataStatus.masterError !== null
 
   let syncStatusText: string
-  if (readOnly) {
+  if (!online && !readOnly) {
+    // 認証確認済みのままオフラインになった場合（UI-E4-08）。
+    // 既存データは表示し、同期操作は無効化する。
+    syncStatusText = 'オフラインです。保存済みのデータを表示しています。'
+  } else if (readOnly) {
     syncStatusText = 'オフラインのため認証確認待ちです。読み取り専用で表示しています。'
   } else if (syncing) {
     syncStatusText = '同期中…'
@@ -87,7 +91,7 @@ export function Home() {
     syncStatusText = '未同期'
   }
 
-  const showRetry = !readOnly && (syncFailed || masterFailed) && !syncing
+  const showRetry = online && !readOnly && (syncFailed || masterFailed) && !syncing
 
   return (
     <div className="page home-page">

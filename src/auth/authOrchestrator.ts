@@ -14,6 +14,10 @@
 // - ログアウト（現在端末のみ、scope:'local'）とteardown。
 // - オフライン起動時の読み取り専用暫定表示と、オンライン復帰後の
 //   profiles確認。
+// E4-5: 同期契機（画面復帰・フォーカス・オンライン復帰・手動同期）を
+// SyncControllerへ接続し、Settingsのアカウント／同期／ログアウトを
+// 実接続する（第7.4節・第7.5節）。画面復帰とフォーカスは重なるため
+// 共通の最終試行時刻で一本化し、短時間の連続実行を抑止する。
 // E4-4: DBオープン後に手順7（分類マスタ取得）・手順8（初回同期）・
 // 手順9（ready化）を接続する。マスタ取得失敗時は既存マスタ／固定
 // マスタで表示を継続し、初回同期失敗時も既存ローカルデータを保持
@@ -70,7 +74,7 @@ export interface UserData {
   profileVerified: boolean
   /** Dexie実データの読み取り層（E4-4）。 */
   repository: ReadRepository
-  /** 同期の単一実行・状態管理（E4-4。契機配線はE4-5）。 */
+  /** 同期の単一実行・状態管理（E4-4。契機配線はE4-5で接続済み）。 */
   syncController: SyncController
   /** マスタ取得元と取得失敗の分類（サーバー未取得が画面で分かるように）。 */
   dataStatus: {
@@ -85,6 +89,8 @@ export interface AuthSnapshot {
   email: string | null
   error: ClassifiedAuthError | null
   userData: UserData | null
+  /** ブラウザのオンライン状態（第7.5節の状態表示「オフライン」用）。 */
+  online: boolean
 }
 
 /** Orchestratorが使うクライアント形状（モック注入用に最小化）。 */
@@ -136,7 +142,19 @@ export interface AuthOrchestratorDeps {
   fetchMastersFn?: () => Promise<Masters>
   /** 同期1サイクル実行口（既定はSyncClient.syncCycle）。テストで差し替え可能。 */
   syncRunner?: (db: RecipeDb, uid: string) => Promise<SyncCycleResult>
+  /** 現在時刻ms（既定はDate.now）。自動契機の抑止間隔判定用。 */
+  now?: () => number
 }
+
+/**
+ * 画面復帰・フォーカスによる自動同期の最小間隔（第7.4節「前回試行から
+ * 短時間の連続実行を抑止する」）。設計に具体値の規定はないため実装側で
+ * 30秒とし、レビュー確認対象とする。手動同期とオンライン復帰は対象外。
+ */
+export const AUTO_SYNC_MIN_INTERVAL_MS = 30_000
+
+/** 同期契機（第7.4節。初回・書き込み後は別経路）。 */
+export type SyncTriggerReason = 'visible' | 'focus' | 'online' | 'manual'
 
 /** profiles再試行間隔（第4.4.1節: 初回＋最大3回、1秒→2秒→4秒）。 */
 export const PROFILE_RETRY_DELAYS_MS: readonly number[] = [1000, 2000, 4000]
@@ -160,6 +178,9 @@ export class AuthOrchestrator {
   private readonly beforeTeardown?: () => Promise<void>
   private readonly fetchMastersFn: () => Promise<Masters>
   private readonly syncRunner: (db: RecipeDb, uid: string) => Promise<SyncCycleResult>
+  private readonly now: () => number
+  /** 画面復帰・フォーカス自動同期の最終試行時刻（共通で一本化）。 */
+  private lastAutoSyncAttemptAt: number | null = null
   /** マスタ＋同期の再実行（retrySync）の多重実行防止。 */
   private syncRetryInFlight: Promise<void> | null = null
 
@@ -169,6 +190,7 @@ export class AuthOrchestrator {
     email: null,
     error: null,
     userData: null,
+    online: true,
   }
   private readonly listeners = new Set<() => void>()
 
@@ -194,6 +216,8 @@ export class AuthOrchestrator {
     this.sleep =
       deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.beforeTeardown = deps.beforeTeardown
+    this.now = deps.now ?? (() => Date.now())
+    this.snapshot = { ...this.snapshot, online: this.isOnline() }
     const supabaseClient = deps.client as unknown as SupabaseClient
     this.fetchMastersFn = deps.fetchMastersFn ?? (() => fetchMasters(supabaseClient))
     this.syncRunner =
@@ -452,6 +476,7 @@ export class AuthOrchestrator {
     // switchUserで旧接続を閉じる（close完了を待つ）。旧ユーザーの
     // SyncControllerは新規受付を止める（第4.4節手順2）。
     this.snapshot.userData?.syncController.stop()
+    this.lastAutoSyncAttemptAt = null
     this.setSnapshot({
       phase: 'restoringSession',
       uid,
@@ -599,8 +624,8 @@ export class AuthOrchestrator {
   }
 
   /**
-   * マスタ取得＋同期の再試行（Homeの同期エラーからの再試行、UI-E4-06。
-   * 契機配線の本格接続はE4-5）。多重実行は1回に束ねる。
+   * マスタ取得＋同期の再試行（Homeの同期エラーからの再試行、UI-E4-06）。
+   * 多重実行は1回に束ねる。
    */
   async retrySync(): Promise<void> {
     const { uid, userData } = this.snapshot
@@ -615,6 +640,84 @@ export class AuthOrchestrator {
     })
     this.syncRetryInFlight = promise
     return promise
+  }
+
+  /**
+   * 同期のみ実行した後のready／readyStale判定（手順9と同じ基準:
+   * 同期成功かつマスタ取得成功でready）。初期化中・切替中は触らない。
+   */
+  private applySyncOutcome(
+    uid: string,
+    generation: number,
+    status: string,
+  ): void {
+    if (generation !== this.initGeneration || this.signingOut) return
+    if (this.snapshot.uid !== uid || !this.snapshot.userData) return
+    if (this.snapshot.phase !== 'ready' && this.snapshot.phase !== 'readyStale') {
+      return
+    }
+    const masterOk = this.snapshot.userData.dataStatus.masterError === null
+    this.setSnapshot({
+      phase: status === 'success' && masterOk ? 'ready' : 'readyStale',
+      error: null,
+    })
+  }
+
+  /**
+   * 手動同期（Settings／同期状態表示のボタン、第7.4節）。
+   * マスタ取得に失敗している場合はマスタ再取得＋同期（retrySync）、
+   * それ以外は同期のみ実行する。連打はSyncControllerが単一実行＋
+   * 終了後1回だけ再実行へ集約する（LIVE-12）。オフライン・認証
+   * 確認前・ログアウト中は開始しない（UI-E4-08）。
+   */
+  async manualSync(): Promise<void> {
+    const { uid, userData, phase } = this.snapshot
+    if (!uid || !userData?.profileVerified || this.signingOut) return
+    if (!this.isOnline()) return
+    if (phase !== 'ready' && phase !== 'readyStale') return
+    if (userData.dataStatus.masterError !== null) {
+      await this.retrySync()
+      return
+    }
+    const generation = this.initGeneration
+    const state = await userData.syncController.requestSync('manual')
+    this.applySyncOutcome(uid, generation, state.status)
+  }
+
+  /**
+   * 自動契機（画面復帰・フォーカス）の同期（第7.4節、LIVE-11）。
+   * 両契機は共通の最終試行時刻で一本化し、最小間隔内の連続発生と
+   * 同期実行中の追加要求は抑止する（自動契機では再実行を予約しない。
+   * 同期失敗後の再試行は手動・オンライン復帰・間隔経過後の画面復帰で
+   * 行い、自動無限リトライはしない）。
+   */
+  async handleSyncTrigger(reason: 'visible' | 'focus'): Promise<void> {
+    const { uid, userData, phase } = this.snapshot
+    if (!uid || !userData?.profileVerified || this.signingOut) return
+    if (!this.isOnline()) return
+    if (phase !== 'ready' && phase !== 'readyStale') return
+    if (userData.syncController.getState().status === 'syncing') return
+    if (this.syncRetryInFlight) return
+    const now = this.now()
+    if (
+      this.lastAutoSyncAttemptAt !== null &&
+      now - this.lastAutoSyncAttemptAt < AUTO_SYNC_MIN_INTERVAL_MS
+    ) {
+      return
+    }
+    this.lastAutoSyncAttemptAt = now
+    if (userData.dataStatus.masterError !== null) {
+      await this.retrySync()
+      return
+    }
+    const generation = this.initGeneration
+    const state = await userData.syncController.requestSync(reason)
+    this.applySyncOutcome(uid, generation, state.status)
+  }
+
+  /** オフライン遷移（状態表示用。同期・書き込み操作は無効化する）。 */
+  handleOffline(): void {
+    if (this.snapshot.online) this.setSnapshot({ online: false })
   }
 
   private async fetchProfileWithRetry(
@@ -727,8 +830,13 @@ export class AuthOrchestrator {
     await this.bootstrap(uid, this.snapshot.email, {})
   }
 
-  /** オンライン復帰時の認証確認（第4.5節手順7）。 */
+  /**
+   * オンライン復帰（第4.5節手順7・第7.4節、LIVE-10）。認証確認待ちは
+   * profiles確認から再実行し、確認済みなら同期を実行する。最小間隔の
+   * 抑止は適用しない（復帰直後の再確認・再同期を優先する）。
+   */
   async handleOnline(): Promise<void> {
+    if (!this.snapshot.online) this.setSnapshot({ online: true })
     const { uid, userData, phase } = this.snapshot
     if (!uid) {
       // getSession自体の失敗でuid未確定の場合も、復帰で再実行する。
@@ -741,8 +849,24 @@ export class AuthOrchestrator {
     }
     if (userData && !userData.profileVerified) {
       await this.bootstrap(uid, this.snapshot.email, { reuseDb: true })
-    } else if (phase === 'sessionUnverified') {
+      return
+    }
+    if (phase === 'sessionUnverified') {
       await this.bootstrap(uid, this.snapshot.email, {})
+      return
+    }
+    if (
+      userData?.profileVerified &&
+      !this.signingOut &&
+      (phase === 'ready' || phase === 'readyStale')
+    ) {
+      if (userData.dataStatus.masterError !== null) {
+        await this.retrySync()
+        return
+      }
+      const generation = this.initGeneration
+      const state = await userData.syncController.requestSync('online')
+      this.applySyncOutcome(uid, generation, state.status)
     }
   }
 

@@ -3,8 +3,10 @@ import { CONFIG_ERROR_MESSAGE } from './auth/authState'
 import { AuthProvider } from './auth/AuthProvider'
 import { useAuth } from './auth/authContext'
 import { LoginPage } from './auth/LoginPage'
+import { useState } from 'react'
 import { UserDataProvider } from './data/UserDataProvider'
 import { Home } from './pages/Home'
+import { Settings } from './pages/Settings'
 
 // E4-3〜E4-4: 認証ゲート＋初期化状態に応じた画面分岐。
 // - URL認証パラメータの検出・除去は起動前（main.tsx）で完了している。
@@ -16,6 +18,10 @@ import { Home } from './pages/Home'
 //   （initialSyncing）もHomeの骨格と既存ローカルデータを先行表示し、
 //   同期中であることを示す（第4.4節手順8、UI-E4-05）。
 // - オフライン暫定表示は読み取り専用・認証確認待ちを明示する。
+// - E4-5でSettings（アカウント／同期／ログアウト）を実接続し、
+//   4タブ（Home／レシピ／調理記録／設定）のシェルにした。レシピ・
+//   調理記録はE5／E8接続までプレースホルダとし、モック画面を本番
+//   画面として表示しない（計画v1.7 第3.2節）。
 
 function BootstrapScreen({ message }: { message: string }) {
   return (
@@ -61,13 +67,64 @@ function BootstrapErrorScreen() {
   )
 }
 
+type ShellTab = 'home' | 'recipes' | 'records' | 'settings'
+
+const SHELL_TABS: readonly { id: ShellTab; label: string }[] = [
+  { id: 'home', label: 'Home' },
+  { id: 'recipes', label: 'レシピ' },
+  { id: 'records', label: '調理記録' },
+  { id: 'settings', label: '設定' },
+]
+
+function PlaceholderPage({ title }: { title: string }) {
+  return (
+    <div className="page">
+      <h1 className="page-title">{title}</h1>
+      <p className="muted">この画面は今後の工程で接続します。</p>
+    </div>
+  )
+}
+
 function AuthenticatedShell() {
   const { userData } = useAuth()
+  const [tab, setTab] = useState<ShellTab>('home')
   if (!userData) return <BootstrapScreen message="初期化中…" />
   return (
-    <main className="main">
-      <Home />
-    </main>
+    <div className="app-shell">
+      <nav className="sidebar" aria-label="メインナビゲーション">
+        <div className="sidebar-logo">レシピ研究所</div>
+        {SHELL_TABS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={`nav-item${tab === item.id ? ' on' : ''}`}
+            aria-current={tab === item.id ? 'page' : undefined}
+            onClick={() => setTab(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </nav>
+      <main className="main">
+        {tab === 'home' ? <Home /> : null}
+        {tab === 'recipes' ? <PlaceholderPage title="レシピ" /> : null}
+        {tab === 'records' ? <PlaceholderPage title="調理記録" /> : null}
+        {tab === 'settings' ? <Settings /> : null}
+      </main>
+      <nav className="tabbar" aria-label="メインナビゲーション">
+        {SHELL_TABS.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className={`tab-item${tab === item.id ? ' on' : ''}`}
+            aria-current={tab === item.id ? 'page' : undefined}
+            onClick={() => setTab(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </nav>
+    </div>
   )
 }
 

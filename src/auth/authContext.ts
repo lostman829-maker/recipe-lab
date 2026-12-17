@@ -16,6 +16,10 @@ export interface AuthContextValue {
   retryBootstrap: () => Promise<void>
   /** マスタ取得＋同期の再試行（E4-4。Homeの同期エラーから）。 */
   retrySync: () => Promise<void>
+  /** 手動同期（E4-5。Settings／同期状態表示のボタン）。 */
+  manualSync: () => Promise<void>
+  /** ブラウザのオンライン状態（E4-5。オフライン表示・操作無効化用）。 */
+  online: boolean
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null)

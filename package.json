@@ -9,7 +9,7 @@
     "test:e3": "node scripts/e3-checks.mjs && node scripts/e3-dexie-checks.mjs",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test:e4": "node scripts/e4-auth-checks.mjs && node scripts/e4-login-checks.mjs && node scripts/e4-orchestrator-checks.mjs && node scripts/e4-home-checks.mjs"
+    "test:e4": "node scripts/e4-auth-checks.mjs && node scripts/e4-login-checks.mjs && node scripts/e4-orchestrator-checks.mjs && node scripts/e4-home-checks.mjs && node scripts/e4-settings-checks.mjs"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.120.0",

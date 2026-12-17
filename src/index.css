@@ -816,3 +816,61 @@ textarea {
     transition: none;
   }
 }
+
+/* ---------- Settings（E4-5） ---------- */
+.settings-page {
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+.settings-list {
+  margin: 0 0 12px;
+}
+
+.settings-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+  font-size: 14px;
+}
+
+.settings-row dt {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+
+.settings-row dd {
+  margin: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+/* ボタンプレス（小さな動き） */
+.settings-sync-button,
+.settings-logout-button {
+  transition: transform 0.08s ease;
+}
+
+.settings-sync-button:active:not(:disabled),
+.settings-logout-button:active {
+  transform: scale(0.96);
+}
+
+.settings-sync-button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.tab-item:active,
+.nav-item:active {
+  transform: scale(0.96);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-sync-button,
+  .settings-logout-button {
+    transition: none;
+  }
+}

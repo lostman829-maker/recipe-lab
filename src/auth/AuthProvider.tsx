@@ -1,7 +1,8 @@
 // レシピ研究所 E4-3: AuthProvider（AuthOrchestratorのReact接続）
 // 正は承認済み詳細設計 v1.5.1 第4.4節・第4.6節、実装準備計画 v1.7 E4-3。
 // 認証操作の本体は authOrchestrator.ts に集約し、ここでは生成・購読・
-// オンライン復帰イベントの配線だけを行う。LoginPage等の画面は
+// 同期契機イベント（画面復帰・フォーカス・オンライン／オフライン、
+// E4-5）の配線だけを行う。LoginPage等の画面は
 // supabase.auth を直接呼ばない（AUTH-20）。
 
 import {
@@ -44,9 +45,26 @@ export function AuthProvider({
     const onOnline = () => {
       void orchestrator.handleOnline()
     }
+    const onOffline = () => {
+      orchestrator.handleOffline()
+    }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void orchestrator.handleSyncTrigger('visible')
+      }
+    }
+    const onFocus = () => {
+      void orchestrator.handleSyncTrigger('focus')
+    }
     window.addEventListener('online', onOnline)
+    window.addEventListener('offline', onOffline)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    window.addEventListener('focus', onFocus)
     return () => {
       window.removeEventListener('online', onOnline)
+      window.removeEventListener('offline', onOffline)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      window.removeEventListener('focus', onFocus)
       orchestrator.stop()
     }
   }, [orchestrator])
@@ -61,6 +79,7 @@ export function AuthProvider({
     [orchestrator],
   )
   const retrySync = useCallback(() => orchestrator.retrySync(), [orchestrator])
+  const manualSync = useCallback(() => orchestrator.manualSync(), [orchestrator])
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -73,8 +92,10 @@ export function AuthProvider({
       signOut,
       retryBootstrap,
       retrySync,
+      manualSync,
+      online: snapshot.online,
     }),
-    [snapshot, signIn, signOut, retryBootstrap, retrySync],
+    [snapshot, signIn, signOut, retryBootstrap, retrySync, manualSync],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>
