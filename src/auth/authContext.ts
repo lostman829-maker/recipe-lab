@@ -14,6 +14,8 @@ export interface AuthContextValue {
   signIn: (email: string, password: string) => Promise<SignInResult>
   signOut: () => Promise<void>
   retryBootstrap: () => Promise<void>
+  /** マスタ取得＋同期の再試行（E4-4。Homeの同期エラーから）。 */
+  retrySync: () => Promise<void>
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null)

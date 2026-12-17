@@ -4,16 +4,18 @@ import { AuthProvider } from './auth/AuthProvider'
 import { useAuth } from './auth/authContext'
 import { LoginPage } from './auth/LoginPage'
 import { UserDataProvider } from './data/UserDataProvider'
+import { Home } from './pages/Home'
 
-// E4-3: 認証ゲート＋初期化状態に応じた画面分岐。
+// E4-3〜E4-4: 認証ゲート＋初期化状態に応じた画面分岐。
 // - URL認証パラメータの検出・除去は起動前（main.tsx）で完了している。
 // - 設定不足時はモック画面へフォールバックせず設定エラーを表示する（AUTH-16）。
 // - 未認証時はログイン画面のみを表示し、業務画面・モック画面を表示しない（AUTH-01）。
 // - 認証済みツリーは key={uid} で再マウントし、旧ユーザーの画面・
 //   メモリ状態を破棄する（詳細設計第4.4節手順4）。
-// - 実データHome・マスタ・初回同期はE4-4で接続する。それまでは
-//   業務データを表示しないプレースホルダとし、オフライン暫定表示
-//   （読み取り専用・認証確認待ち）を明示する。
+// - E4-4でマスタ・初回同期・実データHomeを接続した。初期化中
+//   （initialSyncing）もHomeの骨格と既存ローカルデータを先行表示し、
+//   同期中であることを示す（第4.4節手順8、UI-E4-05）。
+// - オフライン暫定表示は読み取り専用・認証確認待ちを明示する。
 
 function BootstrapScreen({ message }: { message: string }) {
   return (
@@ -60,29 +62,11 @@ function BootstrapErrorScreen() {
 }
 
 function AuthenticatedShell() {
-  const { userData, signOut } = useAuth()
+  const { userData } = useAuth()
   if (!userData) return <BootstrapScreen message="初期化中…" />
   return (
-    <main className="login-main">
-      <div className="login-card">
-        <h1 className="login-title">レシピ研究所</h1>
-        {userData.readOnly ? (
-          <p className="auth-banner" role="status">
-            オフラインのため認証確認待ちです。読み取り専用で表示しています。
-          </p>
-        ) : (
-          <p className="login-subtitle">
-            ログインしました。実データの表示は次の工程で接続します。
-          </p>
-        )}
-        <button
-          type="button"
-          className="login-button login-button-secondary"
-          onClick={() => void signOut()}
-        >
-          ログアウト
-        </button>
-      </div>
+    <main className="main">
+      <Home />
     </main>
   )
 }
@@ -93,7 +77,17 @@ function AuthGate() {
     case 'booting':
     case 'restoringSession':
     case 'openingDatabase':
+      return <BootstrapScreen message="初期化中…" />
     case 'initialSyncing':
+      // DB接続とプロフィール確認が終わっていれば、Homeの骨格と既存
+      // ローカルデータを先行表示する（同期完了を待たない）。
+      if (userData && uid) {
+        return (
+          <UserDataProvider key={uid} value={userData}>
+            <AuthenticatedShell />
+          </UserDataProvider>
+        )
+      }
       return <BootstrapScreen message="初期化中…" />
     case 'signingOut':
       return <BootstrapScreen message="ログアウト中…" />

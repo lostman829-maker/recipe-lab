@@ -60,6 +60,7 @@ export function AuthProvider({
     () => orchestrator.retryBootstrap(),
     [orchestrator],
   )
+  const retrySync = useCallback(() => orchestrator.retrySync(), [orchestrator])
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -71,8 +72,9 @@ export function AuthProvider({
       signIn,
       signOut,
       retryBootstrap,
+      retrySync,
     }),
-    [snapshot, signIn, signOut, retryBootstrap],
+    [snapshot, signIn, signOut, retryBootstrap, retrySync],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

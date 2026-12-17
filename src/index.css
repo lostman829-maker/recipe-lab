@@ -732,3 +732,87 @@ textarea {
   font-size: 14px;
   text-align: center;
 }
+
+/* ---------- 実データHome・同期状態（E4-4） ---------- */
+.home-page {
+  max-width: 640px;
+  margin: 0 auto;
+}
+
+.home-profile {
+  color: var(--muted);
+  font-size: 14px;
+  margin: 4px 0 12px;
+}
+
+.home-sync-status {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 20px;
+  text-align: center;
+}
+
+.home-sync-error {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.home-retry-button {
+  border: 1px solid var(--accent);
+  background: var(--surface);
+  color: var(--accent-dark);
+  border-radius: 999px;
+  padding: 4px 14px;
+  font-size: 14px;
+  transition: transform 0.08s ease;
+}
+
+/* ボタンプレス（小さな動き） */
+.home-retry-button:active {
+  transform: scale(0.96);
+}
+
+.home-favorite {
+  color: #f9a825;
+}
+
+/* スケルトンスクリーン（小さな動き。ローカルデータがない初回のみ） */
+.home-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.home-skeleton-bar {
+  height: 64px;
+  border-radius: 12px;
+  background: var(--chip-bg);
+  animation: home-skeleton-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes home-skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.home-logout-button {
+  width: 100%;
+  margin-top: 8px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .home-skeleton-bar {
+    animation: none;
+  }
+  .home-retry-button {
+    transition: none;
+  }
+}

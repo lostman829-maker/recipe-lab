@@ -8,15 +8,18 @@
 // - 起動順序: URL除去（main.tsxで完了済み）→ onAuthStateChange購読 →
 //   getSession()。購読とgetSessionは並行開始しない。
 // - 初回ログイン／セッション復元／ユーザー切替を単一の初期化
-//   シーケンス（世代無効化 → switchUser → profiles取得 → openUserDb）
+//   シーケンス（世代無効化 → switchUser → profiles取得 → openUserDb →
+//   マスタ取得 → 初回同期 → ready化）
 //   へ一本化し、uid／初期化世代単位で重複実行を防ぐ。
 // - ログアウト（現在端末のみ、scope:'local'）とteardown。
 // - オフライン起動時の読み取り専用暫定表示と、オンライン復帰後の
 //   profiles確認。
-// マスタ取得・初回同期・実データHomeは E4-4 の範囲であり、ここでは
-// DBオープンまでで止める。そのため初期化完了後の状態は、初回同期が
-// 未完了であることを表す readyStale とする（ready化はE4-4で
-// initialSyncing を経て行う。readyStale→initialSyncing は遷移表で許可）。
+// E4-4: DBオープン後に手順7（分類マスタ取得）・手順8（初回同期）・
+// 手順9（ready化）を接続する。マスタ取得失敗時は既存マスタ／固定
+// マスタで表示を継続し、初回同期失敗時も既存ローカルデータを保持
+// したまま readyStale とする（第4.4節手順7〜8）。オフライン暫定
+// 表示ではマスタ取得・同期を行わず、オンライン復帰後のprofiles確認
+// を経て手順7以降を実行する（第4.5節）。
 //
 // 秘密情報: パスワード・トークンを保持・記録しない。セッション
 // オブジェクトはuid確定に必要な user.id / user.email のみ読み取る。
@@ -29,10 +32,25 @@ import {
   type ClassifiedAuthError,
 } from './authState'
 import { performSignIn, type SignInResult } from './signIn'
-import { openUserDb, type RecipeDb } from '../data/db'
+import { DexieChangeStore, openUserDb, putMasters, type RecipeDb } from '../data/db'
 import { SessionAbortedError, SessionManager } from '../data/session'
+import {
+  ReadRepository,
+  validateMasters,
+  type MasterSource,
+  type Masters,
+} from '../data/repository'
+import { SyncController } from '../data/syncController'
+import {
+  SyncClient,
+  createSupabaseSyncRpc,
+  fetchMasters,
+  type SyncCycleResult,
+} from '../data/sync'
+import type { SupabaseClient } from '@supabase/supabase-js'
 
-/** profiles行（表示名初期値はE4-4前に確定する未決事項のため生値を保持）。 */
+/** profiles行。表示名NULLはDB上NULLのまま維持し、画面上でのみ
+ * 「未設定」と表示する（2026-12-17ユーザー承認A。自動補完・自動更新なし）。 */
 export interface Profile {
   id: string
   displayName: string | null
@@ -50,6 +68,15 @@ export interface UserData {
   readOnly: boolean
   /** profiles確認（第4.4節手順5）が完了しているか。 */
   profileVerified: boolean
+  /** Dexie実データの読み取り層（E4-4）。 */
+  repository: ReadRepository
+  /** 同期の単一実行・状態管理（E4-4。契機配線はE4-5）。 */
+  syncController: SyncController
+  /** マスタ取得元と取得失敗の分類（サーバー未取得が画面で分かるように）。 */
+  dataStatus: {
+    masterSource: MasterSource
+    masterError: ClassifiedAuthError | null
+  }
 }
 
 export interface AuthSnapshot {
@@ -105,6 +132,10 @@ export interface AuthOrchestratorDeps {
   sleep?: (ms: number) => Promise<void>
   /** teardown直前の下書き保存フック契約（第3.8節。E4では対象画面なし）。 */
   beforeTeardown?: () => Promise<void>
+  /** マスタ取得口（既定はfetchMasters）。テストで差し替え可能。 */
+  fetchMastersFn?: () => Promise<Masters>
+  /** 同期1サイクル実行口（既定はSyncClient.syncCycle）。テストで差し替え可能。 */
+  syncRunner?: (db: RecipeDb, uid: string) => Promise<SyncCycleResult>
 }
 
 /** profiles再試行間隔（第4.4.1節: 初回＋最大3回、1秒→2秒→4秒）。 */
@@ -127,6 +158,10 @@ export class AuthOrchestrator {
   private readonly isOnline: () => boolean
   private readonly sleep: (ms: number) => Promise<void>
   private readonly beforeTeardown?: () => Promise<void>
+  private readonly fetchMastersFn: () => Promise<Masters>
+  private readonly syncRunner: (db: RecipeDb, uid: string) => Promise<SyncCycleResult>
+  /** マスタ＋同期の再実行（retrySync）の多重実行防止。 */
+  private syncRetryInFlight: Promise<void> | null = null
 
   private snapshot: AuthSnapshot = {
     phase: 'booting',
@@ -159,6 +194,17 @@ export class AuthOrchestrator {
     this.sleep =
       deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.beforeTeardown = deps.beforeTeardown
+    const supabaseClient = deps.client as unknown as SupabaseClient
+    this.fetchMastersFn = deps.fetchMastersFn ?? (() => fetchMasters(supabaseClient))
+    this.syncRunner =
+      deps.syncRunner ??
+      ((db, uid) =>
+        new SyncClient({
+          rpc: createSupabaseSyncRpc(supabaseClient),
+          store: new DexieChangeStore(db),
+          session: this.sessionManager,
+          uid,
+        }).syncCycle())
   }
 
   getSnapshot = (): AuthSnapshot => this.snapshot
@@ -403,7 +449,9 @@ export class AuthOrchestrator {
 
     // 手順2〜4: 世代無効化（initGeneration更新済み）、旧画面・メモリ
     // 状態の破棄（userDataを外す。key={uid}再マウントはApp側）、
-    // switchUserで旧接続を閉じる（close完了を待つ）。
+    // switchUserで旧接続を閉じる（close完了を待つ）。旧ユーザーの
+    // SyncControllerは新規受付を止める（第4.4節手順2）。
+    this.snapshot.userData?.syncController.stop()
     this.setSnapshot({
       phase: 'restoringSession',
       uid,
@@ -455,20 +503,118 @@ export class AuthOrchestrator {
     if (this.isStale(generation, uid)) return
 
     const verified = online && profile !== null
-    this.setSnapshot({
-      // 初回同期（E4-4）が未完了のため readyStale。オフライン暫定
-      // 表示は readOnly + profileVerified=false で区別する。
-      phase: 'readyStale',
-      error: null,
-      userData: {
-        uid,
-        generation: this.sessionManager.generation,
-        profile,
-        db,
-        readOnly: !verified,
-        profileVerified: verified,
-      },
+    const repository = new ReadRepository(db)
+    const syncController = new SyncController({
+      uid,
+      generation: this.sessionManager.generation,
+      runCycle: () => this.syncRunner(db, uid),
+      // 抑止条件（第7.4節）: プロフィール確認前・オフラインでは開始しない。
+      canSync: () =>
+        this.snapshot.uid === uid &&
+        this.snapshot.userData?.profileVerified === true &&
+        this.isOnline() &&
+        !this.signingOut,
     })
+    const userData: UserData = {
+      uid,
+      generation: this.sessionManager.generation,
+      profile,
+      db,
+      readOnly: !verified,
+      profileVerified: verified,
+      repository,
+      syncController,
+      dataStatus: { masterSource: 'fixed', masterError: null },
+    }
+
+    if (!verified) {
+      // オフライン暫定表示（第4.5節）。マスタ取得・初回同期は行わず、
+      // 既存Dexieマスタ（なければ固定マスタ）で読み取り専用表示する。
+      const { source } = await repository.getMasters().catch(() => ({
+        source: 'fixed' as const,
+      }))
+      if (this.isStale(generation, uid)) return
+      userData.dataStatus = { masterSource: source, masterError: null }
+      this.setSnapshot({ phase: 'readyStale', error: null, userData })
+      return
+    }
+
+    // 手順7〜8の前にuserDataを公開し、Homeの骨格と既存ローカル
+    // データを先行表示する（第4.4節手順8、UI-E4-05）。
+    this.setSnapshot({ phase: 'initialSyncing', error: null, userData })
+    await this.runMastersAndSync(uid, generation, userData)
+  }
+
+  /**
+   * 手順7（分類マスタ取得）・手順8（初回同期）・手順9（ready化）。
+   * マスタ取得失敗時は既存マスタ／固定マスタで継続し、必須コードが
+   * 欠けた応答で既存マスタを上書きしない。同期失敗時も既存データは
+   * 消さず readyStale とする。
+   */
+  private async runMastersAndSync(
+    uid: string,
+    generation: number,
+    userData: UserData,
+  ): Promise<void> {
+    const { db, repository, syncController } = userData
+    let masterSource: MasterSource = 'fixed'
+    let masterError: ClassifiedAuthError | null = null
+    try {
+      const masters = await this.fetchMastersFn()
+      if (this.isStale(generation, uid)) return
+      if (!validateMasters(masters)) {
+        // 必須コード欠落・重複時は既存ローカル値を上書きしない（BOOT-09）。
+        throw Object.assign(new Error('master validation failed'), {
+          name: 'MasterDataError',
+        })
+      }
+      await putMasters(db, masters)
+      if (this.isStale(generation, uid)) return
+      masterSource = 'server'
+    } catch {
+      if (this.isStale(generation, uid)) return
+      masterError = classifiedAuthError('MasterDataError')
+      const existing = await repository.getMasters().catch(() => null)
+      if (this.isStale(generation, uid)) return
+      // 既存マスタがあればそれを使い、なければ固定マスタで継続する
+      // （BOOT-07／BOOT-08。サーバーマスタ未取得と分かるよう区別する）。
+      masterSource = existing?.source ?? 'fixed'
+    }
+    userData.dataStatus = { masterSource, masterError }
+    if (this.snapshot.userData === userData) {
+      this.setSnapshot({ userData: { ...userData } })
+    }
+
+    const syncState = await syncController.requestSync('initial')
+    if (this.isStale(generation, uid)) return
+    // 手順9 ready化: 同期成功かつマスタ取得成功でready、それ以外は
+    // 既存ローカルデータを保持したままreadyStale（再試行可能）。
+    this.setSnapshot({
+      phase:
+        syncState.status === 'success' && masterError === null
+          ? 'ready'
+          : 'readyStale',
+      error: null,
+    })
+  }
+
+  /**
+   * マスタ取得＋同期の再試行（Homeの同期エラーからの再試行、UI-E4-06。
+   * 契機配線の本格接続はE4-5）。多重実行は1回に束ねる。
+   */
+  async retrySync(): Promise<void> {
+    const { uid, userData } = this.snapshot
+    if (!uid || !userData?.profileVerified || this.signingOut) return
+    if (this.syncRetryInFlight) return this.syncRetryInFlight
+    const generation = this.initGeneration
+    const promise = (async () => {
+      this.setSnapshot({ phase: 'initialSyncing', error: null })
+      await this.runMastersAndSync(uid, generation, userData)
+    })().finally(() => {
+      if (this.syncRetryInFlight === promise) this.syncRetryInFlight = null
+    })
+    this.syncRetryInFlight = promise
+    return promise
   }
 
   private async fetchProfileWithRetry(
@@ -610,6 +756,7 @@ export class AuthOrchestrator {
     this.signingOut = true
     this.initGeneration++
     this.inFlight = null
+    this.snapshot.userData?.syncController.stop()
     this.setSnapshot({ phase: 'signingOut', error: null })
     try {
       if (this.beforeTeardown) {
@@ -636,6 +783,7 @@ export class AuthOrchestrator {
   private async teardownToSignedOut(error: ClassifiedAuthError | null): Promise<void> {
     this.initGeneration++
     this.inFlight = null
+    this.snapshot.userData?.syncController.stop()
     await this.sessionManager.logout()
     this.setSnapshot({
       phase: 'signedOut',
