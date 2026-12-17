@@ -116,6 +116,47 @@ export type DirectInsertTable = (typeof DIRECT_INSERT_TABLES)[number]
 export const DIRECT_DELETE_TABLES = ['recipe_tags', 'recipe_methods'] as const
 export type DirectDeleteTable = (typeof DIRECT_DELETE_TABLES)[number]
 
+/**
+ * 直接DELETEで必須の削除条件（移行0001の主キーそのもの）。
+ * recipe_tags: primary key (recipe_id, tag_id)
+ * recipe_methods: primary key (recipe_id, method_code)
+ * この2列をちょうど指定した場合だけ、対象関係1件の解除になる。
+ * 空・欠落・余分な列を許すと、行フィルタなし／広すぎる条件で
+ * 自ユーザーの行を一括削除する経路になるため通信前に拒否する。
+ */
+export const DIRECT_DELETE_MATCH_KEYS = {
+  recipe_tags: ['recipe_id', 'tag_id'],
+  recipe_methods: ['recipe_id', 'method_code'],
+} as const satisfies Record<DirectDeleteTable, readonly string[]>
+
+const UUID_PATTERN =
+  /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+
+/**
+ * 直接DELETEの match が主キー2列をちょうど指定しているか検証する。
+ * recipe_id・tag_id は uuid、method_code は空白を含まない非空文字列
+ * でなければならない。検証を通らない match は通信へ渡さない。
+ */
+export function isValidDirectDeleteMatch(
+  table: DirectDeleteTable,
+  match: Record<string, unknown>,
+): boolean {
+  const required = DIRECT_DELETE_MATCH_KEYS[table] as readonly string[]
+  const keys = Object.keys(match)
+  if (keys.length !== required.length) return false
+  if (!required.every((key) => keys.includes(key))) return false
+  for (const key of required) {
+    const value = match[key]
+    if (typeof value !== 'string' || value.length === 0) return false
+    if (key === 'method_code') {
+      if (value.trim() !== value || /\s/.test(value)) return false
+    } else if (!UUID_PATTERN.test(value)) {
+      return false
+    }
+  }
+  return true
+}
+
 /** 書き込みの通信口。既定はSupabaseクライアント。テストで差し替える。 */
 export interface WriteTransport {
   rpc(functionName: string, args: Record<string, unknown>): Promise<unknown>
@@ -161,6 +202,11 @@ export function createSupabaseWriteTransport(client: SupabaseClient): WriteTrans
       return (rows[0] as Record<string, unknown> | undefined) ?? null
     },
     async directDelete(table, match) {
+      // 呼び出し側の検証を通っていない経路でも、主キーで対象を
+      // 限定できないDELETEは通信前に止める（多重防御）。
+      if (!isValidDirectDeleteMatch(table, match)) {
+        throw new Error('invalid direct delete match: primary key columns required')
+      }
       const { data, error } = await client.from(table).delete().match(match).select()
       if (error) throw error
       return Array.isArray(data) ? data.length : 0
@@ -298,9 +344,55 @@ export function classifyWriteError(error: unknown): {
  * タイムゾーン表記で送っても同じハッシュになる）。
  */
 export function formatCookedAtForHash(cookedAt: string): string {
-  const date = new Date(cookedAt)
-  if (Number.isNaN(date.getTime())) return cookedAt
-  return date.toISOString().replace(/\.(\d{3})Z$/, '.$1000Z')
+  // JavaScript Date はミリ秒精度までしか保持しないため、文字列として
+  // 解析し、タイムゾーン差をUTCへ正規化しつつマイクロ秒6桁を保持する。
+  // 解析できない表記は従来どおり入力をそのまま返す（サーバー側の
+  // 正規化に委ね、ここでは同一性判定を緩めない）。
+  const matched =
+    /^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?([Zz]|[+-]\d{2}(?::?\d{2})?)?$/.exec(
+      cookedAt.trim(),
+    )
+  if (!matched) return cookedAt
+  const [, year, month, day, hour, minute, second, fraction = '', zone] = matched
+  const y = Number(year)
+  const mo = Number(month)
+  const d = Number(day)
+  const h = Number(hour)
+  const mi = Number(minute)
+  const s = Number(second)
+  const daysInMonth =
+    mo >= 1 && mo <= 12 ? new Date(Date.UTC(y, mo, 0)).getUTCDate() : 0
+  if (y < 100 || d < 1 || d > daysInMonth || h > 23 || mi > 59 || s > 59) {
+    return cookedAt
+  }
+  // 小数秒はマイクロ秒6桁へ寄せる。7桁目以降は四捨五入し、
+  // 繰り上がりは秒へ反映する（timestamptz の丸めに合わせる）。
+  let micro = Number((fraction + '000000').slice(0, 6))
+  let carrySeconds = 0
+  if (fraction.length > 6 && Number(fraction[6]) >= 5) {
+    micro += 1
+    if (micro === 1_000_000) {
+      micro = 0
+      carrySeconds = 1
+    }
+  }
+  let offsetMinutes = 0
+  if (zone && zone.toUpperCase() !== 'Z') {
+    const sign = zone.startsWith('-') ? -1 : 1
+    const digits = zone.slice(1).replace(':', '')
+    const offsetHour = Number(digits.slice(0, 2))
+    const offsetMinute = Number(digits.slice(2, 4) || '0')
+    if (offsetHour > 23 || offsetMinute > 59) return cookedAt
+    offsetMinutes = sign * (offsetHour * 60 + offsetMinute)
+  } else if (!zone) {
+    // タイムゾーン表記なしは解釈が環境依存になるため正規化しない。
+    return cookedAt
+  }
+  const epochMs =
+    Date.UTC(y, mo - 1, d, h, mi, s + carrySeconds) - offsetMinutes * 60_000
+  const utc = new Date(epochMs)
+  const base = utc.toISOString().replace(/\.\d{3}Z$/, '')
+  return `${base}.${String(micro).padStart(6, '0')}Z`
 }
 
 export class WriteCommands {
@@ -520,13 +612,25 @@ export class WriteCommands {
     return { status: 'saved', result: { row: inserted }, sync, idempotencyKey: null }
   }
 
-  /** 許可された直接DELETE（付け替えの解除）。0件は成功扱いしない。 */
+  /**
+   * 許可された直接DELETE（付け替えの解除）。0件は成功扱いしない。
+   * match は主キー2列（DIRECT_DELETE_MATCH_KEYS）をちょうど指定する
+   * こと。空・欠落・空値・余分な列は通信前に拒否する。
+   */
   async directDelete(
     table: DirectDeleteTable,
     match: Record<string, unknown>,
   ): Promise<WriteOutcome<{ deletedRows: number }>> {
     const gate = this.checkGate<{ deletedRows: number }>(null)
     if (gate) return gate
+    if (!isValidDirectDeleteMatch(table, match)) {
+      return {
+        status: 'failed',
+        error: classifiedAuthError('AuthInputError'),
+        uncertain: false,
+        idempotencyKey: null,
+      }
+    }
     let deletedRows: number
     try {
       deletedRows = await this.transport.directDelete(table, match)

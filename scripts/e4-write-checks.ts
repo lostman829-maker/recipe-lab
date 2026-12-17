@@ -11,9 +11,12 @@ import path from 'node:path'
 import {
   WriteCommands,
   classifyWriteError,
+  createSupabaseWriteTransport,
   formatCookedAtForHash,
+  isValidDirectDeleteMatch,
   type WriteTransport,
 } from '../src/data/writeCommands'
+import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   saveDraft,
   loadDraft,
@@ -73,6 +76,7 @@ class MockServer implements WriteTransport {
   readonly rpcCalls: { fn: string; args: Record<string, unknown> }[] = []
   updateRows = 1
   deleteRows = 1
+  readonly deleteCalls: { table: string; match: Record<string, unknown> }[] = []
   /** 次のRPCで「サーバー確定後に応答喪失」を再現する。 */
   loseNextResponse = false
   private readonly byKey = new Map<
@@ -122,7 +126,11 @@ class MockServer implements WriteTransport {
   ): Promise<Record<string, unknown>> {
     return { id: 'inserted-1', ...row }
   }
-  async directDelete(): Promise<number> {
+  async directDelete(
+    table: string,
+    match: Record<string, unknown>,
+  ): Promise<number> {
+    this.deleteCalls.push({ table, match })
     return this.deleteRows
   }
 }
@@ -375,6 +383,108 @@ async function main() {
     check('WRITE-08 owner_id refused', ownerPatch.status === 'failed')
   }
 
+  // 直接DELETEの削除条件制限（E4-6レビューR1 新規-1）:
+  // 主キー2列（recipe_tags: recipe_id+tag_id /
+  // recipe_methods: recipe_id+method_code）をちょうど指定した場合
+  // だけ送信し、空・欠落・空値・余分な列・不正値は通信前に拒否する。
+  {
+    const h = makeHarness()
+    const recipeId = '11111111-1111-4111-8111-000000000001'
+    const tagId = '22222222-2222-4222-8222-000000000002'
+    const invalidMatches: [string, Record<string, unknown>][] = [
+      ['empty match', {}],
+      ['missing tag_id', { recipe_id: recipeId }],
+      ['missing recipe_id', { tag_id: tagId }],
+      ['empty recipe_id', { recipe_id: '', tag_id: tagId }],
+      ['empty tag_id', { recipe_id: recipeId, tag_id: '' }],
+      ['non-uuid recipe_id', { recipe_id: 'recipe-1', tag_id: tagId }],
+      ['non-string tag_id', { recipe_id: recipeId, tag_id: 42 }],
+      ['extra column', { recipe_id: recipeId, tag_id: tagId, created_at: 'x' }],
+      ['wrong key for table', { recipe_id: recipeId, method_code: 'grill' }],
+    ]
+    for (const [name, match] of invalidMatches) {
+      const outcome = await h.commands.directDelete('recipe_tags', match)
+      check(
+        `directDelete rejects ${name}`,
+        outcome.status === 'failed' && outcome.error.kind === 'AuthInputError',
+      )
+    }
+    const invalidMethodMatches: [string, Record<string, unknown>][] = [
+      ['empty match', {}],
+      ['missing method_code', { recipe_id: recipeId }],
+      ['empty method_code', { recipe_id: recipeId, method_code: '' }],
+      ['blank method_code', { recipe_id: recipeId, method_code: '  ' }],
+      ['extra column', { recipe_id: recipeId, method_code: 'grill', tag_id: tagId }],
+    ]
+    for (const [name, match] of invalidMethodMatches) {
+      const outcome = await h.commands.directDelete('recipe_methods', match)
+      check(
+        `directDelete recipe_methods rejects ${name}`,
+        outcome.status === 'failed' && outcome.error.kind === 'AuthInputError',
+      )
+    }
+    check('directDelete invalid matches never reach transport', h.server.deleteCalls.length === 0)
+    check('directDelete invalid matches do not sync', h.syncRequests === 0)
+
+    // 正規の単一解除は主キー2列で送信され、保存後同期が走る。
+    const okTags = await h.commands.directDelete('recipe_tags', {
+      recipe_id: recipeId,
+      tag_id: tagId,
+    })
+    check(
+      'directDelete valid recipe_tags saved',
+      okTags.status === 'saved' && okTags.result.deletedRows === 1,
+    )
+    const okMethods = await h.commands.directDelete('recipe_methods', {
+      recipe_id: recipeId,
+      method_code: 'grill',
+    })
+    check('directDelete valid recipe_methods saved', okMethods.status === 'saved')
+    check(
+      'directDelete transport received exact primary keys',
+      h.server.deleteCalls.length === 2 &&
+        h.server.deleteCalls[0].table === 'recipe_tags' &&
+        h.server.deleteCalls[1].table === 'recipe_methods',
+    )
+    check('directDelete valid syncs', h.syncRequests === 2)
+
+    // 0件は成功扱いしない（既存WRITE-08方針のDELETE側）。
+    h.server.deleteRows = 0
+    const zero = await h.commands.directDelete('recipe_tags', {
+      recipe_id: recipeId,
+      tag_id: tagId,
+    })
+    check(
+      'directDelete zero rows not saved',
+      zero.status === 'failed' && zero.error.kind === 'PermissionError',
+    )
+
+    // 検証関数の直接確認と、transport側の再検証（多重防御）。
+    check(
+      'isValidDirectDeleteMatch accepts primary key',
+      isValidDirectDeleteMatch('recipe_tags', { recipe_id: recipeId, tag_id: tagId }),
+    )
+    check(
+      'isValidDirectDeleteMatch rejects empty',
+      !isValidDirectDeleteMatch('recipe_methods', {}),
+    )
+    let fromCalls = 0
+    const fakeClient = {
+      from() {
+        fromCalls++
+        throw new Error('must not be called for invalid match')
+      },
+    } as unknown as SupabaseClient
+    const transport = createSupabaseWriteTransport(fakeClient)
+    let transportThrew = false
+    try {
+      await transport.directDelete('recipe_tags', {})
+    } catch {
+      transportThrew = true
+    }
+    check('supabase transport re-validates match before query', transportThrew && fromCalls === 0)
+  }
+
   // set_current_version 成功・オフライン。
   {
     const h = makeHarness()
@@ -427,6 +537,51 @@ async function main() {
     check(
       'cooked_at hash format microseconds',
       formatCookedAtForHash('2026-12-17T03:00:00Z') === '2026-12-17T03:00:00.000000Z',
+    )
+    // E4-6レビューR1 新規-2: マイクロ秒精度を保持する。
+    check(
+      'cooked_at keeps microseconds',
+      formatCookedAtForHash('2026-12-17T03:00:00.123456Z') ===
+        '2026-12-17T03:00:00.123456Z',
+    )
+    check(
+      'cooked_at microsecond difference distinguished',
+      formatCookedAtForHash('2026-12-17T03:00:00.123456Z') !==
+        formatCookedAtForHash('2026-12-17T03:00:00.123457Z'),
+    )
+    check(
+      'cooked_at sub-millisecond difference distinguished',
+      formatCookedAtForHash('2026-12-17T03:00:00.123001Z') !==
+        formatCookedAtForHash('2026-12-17T03:00:00.123002Z'),
+    )
+    check(
+      'cooked_at tz-equivalent with microseconds',
+      formatCookedAtForHash('2026-12-17T12:00:00.123456+09:00') ===
+        '2026-12-17T03:00:00.123456Z',
+    )
+    check(
+      'cooked_at negative offset with microseconds',
+      formatCookedAtForHash('2026-12-16T22:00:00.123456-05:00') ===
+        '2026-12-17T03:00:00.123456Z',
+    )
+    check(
+      'cooked_at short fraction padded to microseconds',
+      formatCookedAtForHash('2026-12-17T03:00:00.12Z') ===
+        '2026-12-17T03:00:00.120000Z',
+    )
+    check(
+      'cooked_at millisecond fraction padded',
+      formatCookedAtForHash('2026-12-17T03:00:00.123Z') ===
+        '2026-12-17T03:00:00.123000Z',
+    )
+    check(
+      'cooked_at offset crossing date boundary',
+      formatCookedAtForHash('2026-12-17T00:30:00.000001+09:00') ===
+        '2026-12-16T15:30:00.000001Z',
+    )
+    check(
+      'cooked_at invalid input passthrough',
+      formatCookedAtForHash('not-a-date') === 'not-a-date',
     )
   }
 
