@@ -36,7 +36,18 @@ import {
   type ClassifiedAuthError,
 } from './authState'
 import { performSignIn, type SignInResult } from './signIn'
-import { DexieChangeStore, openUserDb, putMasters, type RecipeDb } from '../data/db'
+import {
+  DexieChangeStore,
+  DexieDraftStore,
+  openUserDb,
+  putMasters,
+  type RecipeDb,
+} from '../data/db'
+import {
+  WriteCommands,
+  createSupabaseWriteTransport,
+  type WriteTransport,
+} from '../data/writeCommands'
 import { SessionAbortedError, SessionManager } from '../data/session'
 import {
   ReadRepository,
@@ -76,6 +87,8 @@ export interface UserData {
   repository: ReadRepository
   /** 同期の単一実行・状態管理（E4-4。契機配線はE4-5で接続済み）。 */
   syncController: SyncController
+  /** 書き込み共通層（E4-6。フォーム接続はE6／E8）。 */
+  writeCommands: WriteCommands
   /** マスタ取得元と取得失敗の分類（サーバー未取得が画面で分かるように）。 */
   dataStatus: {
     masterSource: MasterSource
@@ -144,6 +157,8 @@ export interface AuthOrchestratorDeps {
   syncRunner?: (db: RecipeDb, uid: string) => Promise<SyncCycleResult>
   /** 現在時刻ms（既定はDate.now）。自動契機の抑止間隔判定用。 */
   now?: () => number
+  /** 書き込み通信口（既定はSupabaseクライアント）。テストで差し替え可能。 */
+  writeTransport?: WriteTransport
 }
 
 /**
@@ -179,6 +194,7 @@ export class AuthOrchestrator {
   private readonly fetchMastersFn: () => Promise<Masters>
   private readonly syncRunner: (db: RecipeDb, uid: string) => Promise<SyncCycleResult>
   private readonly now: () => number
+  private readonly writeTransport: WriteTransport
   /** 画面復帰・フォーカス自動同期の最終試行時刻（共通で一本化）。 */
   private lastAutoSyncAttemptAt: number | null = null
   /** マスタ＋同期の再実行（retrySync）の多重実行防止。 */
@@ -217,6 +233,9 @@ export class AuthOrchestrator {
       deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.beforeTeardown = deps.beforeTeardown
     this.now = deps.now ?? (() => Date.now())
+    this.writeTransport =
+      deps.writeTransport ??
+      createSupabaseWriteTransport(deps.client as unknown as SupabaseClient)
     this.snapshot = { ...this.snapshot, online: this.isOnline() }
     const supabaseClient = deps.client as unknown as SupabaseClient
     this.fetchMastersFn = deps.fetchMastersFn ?? (() => fetchMasters(supabaseClient))
@@ -476,6 +495,7 @@ export class AuthOrchestrator {
     // switchUserで旧接続を閉じる（close完了を待つ）。旧ユーザーの
     // SyncControllerは新規受付を止める（第4.4節手順2）。
     this.snapshot.userData?.syncController.stop()
+    this.snapshot.userData?.writeCommands.stop()
     this.lastAutoSyncAttemptAt = null
     this.setSnapshot({
       phase: 'restoringSession',
@@ -540,6 +560,30 @@ export class AuthOrchestrator {
         this.isOnline() &&
         !this.signingOut,
     })
+    const writeCommands = new WriteCommands({
+      uid,
+      generation: this.sessionManager.generation,
+      transport: this.writeTransport,
+      // 受付条件（第7.7節手順1）: プロフィール確認済み・ログアウト中で
+      // なく、現在のuidと一致する場合だけ。オフラインはWriteCommands側で
+      // 下書き保持へ分岐する。
+      canWrite: () =>
+        this.snapshot.uid === uid &&
+        this.snapshot.userData?.profileVerified === true &&
+        !this.signingOut,
+      isOnline: () => this.isOnline(),
+      isCurrent: () =>
+        generation === this.initGeneration &&
+        this.snapshot.uid === uid &&
+        !this.signingOut,
+      // 書き込み成功後の同期（第7.4節）。結果はready判定へも反映する。
+      requestSync: async () => {
+        const state = await syncController.requestSync('write')
+        this.applySyncOutcome(uid, generation, state.status)
+        return state
+      },
+      draftStore: new DexieDraftStore(db),
+    })
     const userData: UserData = {
       uid,
       generation: this.sessionManager.generation,
@@ -549,6 +593,7 @@ export class AuthOrchestrator {
       profileVerified: verified,
       repository,
       syncController,
+      writeCommands,
       dataStatus: { masterSource: 'fixed', masterError: null },
     }
 
@@ -881,6 +926,7 @@ export class AuthOrchestrator {
     this.initGeneration++
     this.inFlight = null
     this.snapshot.userData?.syncController.stop()
+    this.snapshot.userData?.writeCommands.stop()
     this.setSnapshot({ phase: 'signingOut', error: null })
     try {
       if (this.beforeTeardown) {
@@ -908,6 +954,7 @@ export class AuthOrchestrator {
     this.initGeneration++
     this.inFlight = null
     this.snapshot.userData?.syncController.stop()
+    this.snapshot.userData?.writeCommands.stop()
     await this.sessionManager.logout()
     this.setSnapshot({
       phase: 'signedOut',
