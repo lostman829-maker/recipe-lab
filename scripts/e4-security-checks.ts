@@ -1,9 +1,12 @@
 // E4-7 セキュリティテスト整備（モック＋ビルド成果物検索、実環境接続なし）。
 // 対象: SEC-E4-06（dist内の秘密文字列パターン検索）、
-//       SEC-E4-07/08 のモック可能部分（エラー文言への秘密情報混入なし、
-//       レート制限時に無限リトライしない）、
-//       AUTH-15 / UI-E4-12・16・18 のうち起動順序・URL除去後の再利用。
-// 実環境部分（SEC-E4-01〜05等）はE4-8へ延期済み。
+//       SEC-E4-07/08 のモック可能部分（エラー文言・console捕捉への
+//       秘密情報／認証URL混入なし、レート制限時に無限リトライしない）、
+//       AUTH-15 / UI-E4-12・16・18・20 のモック可能部分（URL除去後の
+//       再読み込み相当の初期化、Authイベント重複時のbootstrap一回、
+//       購読→getSession順序、hash内認証パラメータ除去）。
+// いずれもID全体のPASSではなく部分確認であり、実画面・実ブラウザ・
+// 実機での確認はE4-8へ残す。実環境部分（SEC-E4-01〜05等）もE4-8へ延期済み。
 // SEC-E4-06 は dist が必要なため、先に npm run build を実行すること。
 // 使い方: npm run build && node scripts/e4-security-checks.mjs
 //         （npm run test:e4:security でも同じ）
@@ -13,8 +16,13 @@
 // （キー判定コード中の文字列）を誤検出しない。anonキーは公開前提の
 // ため対象外だが、JWTの role が service_role のものは検出する。
 
+import 'fake-indexeddb/auto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import path from 'node:path'
+import {
+  AuthOrchestrator,
+  type OrchestratorClient,
+} from '../src/auth/authOrchestrator'
 import {
   classifiedAuthError,
   classifyAuthError,
@@ -22,7 +30,13 @@ import {
   type AuthErrorKind,
 } from '../src/auth/authState'
 import { performSignIn, type SignInClient } from '../src/auth/signIn'
-import { cleanUrlAuthParams } from '../src/auth/urlAuthParams'
+import {
+  cleanUrlAuthParams,
+  removeUrlAuthParams,
+} from '../src/auth/urlAuthParams'
+import { openUserDb, type RecipeDb } from '../src/data/db'
+import { fixedMasters } from '../src/data/repository'
+import { SessionManager } from '../src/data/session'
 import { SyncController } from '../src/data/syncController'
 
 let passed = 0
@@ -39,7 +53,147 @@ function check(name: string, cond: boolean) {
 // ダミーの秘密情報（実値ではない）。エラー文言へ漏れないことを確認する。
 const DUMMY_PASSWORD = 'dummy-password-for-test'
 const DUMMY_TOKEN = 'dummy-token-value-for-test'
+const DUMMY_CODE = 'dummy-code-value-for-test'
 const DUMMY_OTHER_UID = '99999999-9999-4999-8999-999999999999'
+const DUMMY_AUTH_URL =
+  `https://example.com/recipe-lab/?access_token=${DUMMY_TOKEN}` +
+  `&code=${DUMMY_CODE}#refresh_token=${DUMMY_TOKEN}`
+const UID_SELF = '11111111-1111-4111-8111-111111111111'
+
+/** console出力を捕捉する（SEC-E4-07のモック部分）。check()は中で呼ばない。 */
+async function captureConsole(run: () => Promise<void>): Promise<string> {
+  const methods = ['log', 'info', 'warn', 'error', 'debug'] as const
+  const originals = methods.map((m) => console[m])
+  const lines: string[] = []
+  for (const m of methods) {
+    console[m] = (...args: unknown[]) => {
+      lines.push(args.map((a) => String(a)).join(' '))
+    }
+  }
+  try {
+    await run()
+  } finally {
+    methods.forEach((m, i) => {
+      console[m] = originals[i]
+    })
+  }
+  return lines.join('\n')
+}
+
+async function flush(times = 10) {
+  for (let i = 0; i < times; i++) await Promise.resolve()
+  await new Promise((r) => setTimeout(r, 0))
+  for (let i = 0; i < times; i++) await Promise.resolve()
+}
+
+/**
+ * AuthOrchestratorのモック接続（実環境接続なし）。
+ * bootstrap回数はprofiles取得回数とDBオープン回数、Dexie切替回数は
+ * SessionManager世代（switchUserのたびに+1）で数える。
+ */
+function mockOrchestrator(sessionUid: string | null) {
+  const calls: string[] = []
+  let listener:
+    | ((event: string, session: { user: { id: string; email: string } } | null) => void)
+    | null = null
+  let profileAttempts = 0
+  let openDbAttempts = 0
+  const client: OrchestratorClient = {
+    auth: {
+      async getSession() {
+        calls.push('getSession')
+        return {
+          data: {
+            session: sessionUid
+              ? { user: { id: sessionUid, email: 'self@example.com' } }
+              : null,
+          },
+          error: null,
+        }
+      },
+      onAuthStateChange(callback) {
+        calls.push('subscribe')
+        listener = callback
+        return {
+          data: { subscription: { unsubscribe: () => calls.push('unsubscribe') } },
+        }
+      },
+      async signInWithPassword() {
+        calls.push('signInWithPassword')
+        return { data: { user: null, session: null }, error: { code: 'invalid_credentials' } }
+      },
+      async signOut(opts) {
+        calls.push(`signOut:${opts.scope}`)
+        return { error: null }
+      },
+    },
+    from() {
+      return {
+        select() {
+          return {
+            eq(_column: 'id', uid: string) {
+              return {
+                async maybeSingle() {
+                  calls.push(`profiles:${uid}`)
+                  profileAttempts++
+                  return { data: { id: uid, display_name: null }, error: null }
+                },
+              }
+            },
+          }
+        },
+      }
+    },
+  }
+  const sessionManager = new SessionManager()
+  const orchestrator = new AuthOrchestrator({
+    client,
+    sessionManager,
+    isOnline: () => true,
+    sleep: async () => {},
+    fetchMastersFn: async () => fixedMasters(),
+    syncRunner: async () => ({ upperRevision: 0, appliedChanges: 0, cursor: 0 }),
+    writeTransport: {
+      rpc: async () => null,
+      directUpdate: async () => 0,
+      directInsert: async () => null,
+      directDelete: async () => 0,
+    },
+    openDb: async (session, uid): Promise<RecipeDb> => {
+      calls.push(`openDb:${uid}`)
+      openDbAttempts++
+      return openUserDb(session, uid)
+    },
+  })
+  return {
+    orchestrator,
+    sessionManager,
+    calls,
+    emit(event: string, uid: string | null) {
+      listener?.(event, uid ? { user: { id: uid, email: 'self@example.com' } } : null)
+    },
+    get profileAttempts() {
+      return profileAttempts
+    },
+    get openDbAttempts() {
+      return openDbAttempts
+    },
+  }
+}
+
+function fakeWindow(href: string) {
+  const replaced: string[] = []
+  const win = {
+    location: { href },
+    history: {
+      state: null,
+      replaceState: (_state: unknown, _title: string, url: string) => {
+        replaced.push(url)
+      },
+    },
+  } as unknown as Window
+  return { win, replaced }
+}
 
 function listFiles(dir: string): string[] {
   const out: string[] = []
@@ -180,6 +334,56 @@ async function main() {
         state.error !== null &&
         secrets.every((secret) => !state.error!.message.includes(secret)),
     )
+    // console捕捉＋認証URL全体の非表示（モック部分。実画面・実ブラウザの
+    // console確認はE4-8残し）。生エラー・URL除去の各経路で、ダミー秘密値・
+    // 認証URL・URLパラメータ値がconsoleにも表示文言にも出ないことを見る。
+    const urlSecrets = [...secrets, DUMMY_CODE, DUMMY_AUTH_URL]
+    const surfaced: string[] = []
+    const captured = await captureConsole(async () => {
+      surfaced.push(
+        classifyAuthError(new Error(`failed ${DUMMY_AUTH_URL} ${DUMMY_PASSWORD}`))
+          .message,
+      )
+      const urlClient: SignInClient = {
+        auth: {
+          async signInWithPassword() {
+            return {
+              data: { user: null, session: null },
+              error: { code: 'invalid_credentials', message: DUMMY_AUTH_URL },
+            }
+          },
+        },
+      }
+      const loginResult = await performSignIn(
+        urlClient,
+        'user@example.com',
+        DUMMY_PASSWORD,
+      )
+      if (loginResult.status === 'error') surfaced.push(loginResult.error.message)
+      const urlController = new SyncController({
+        uid: 'self-uid',
+        generation: 1,
+        runCycle: async () => {
+          throw new Error(`rpc failed ${DUMMY_AUTH_URL}`)
+        },
+      })
+      const syncState = await urlController.requestSync('manual')
+      if (syncState.error) surfaced.push(syncState.error.message)
+      const { win, replaced } = fakeWindow(DUMMY_AUTH_URL)
+      removeUrlAuthParams(win)
+      surfaced.push(...replaced)
+    })
+    check(
+      'SEC-E4-07（モック部分）consoleへトークン/パスワード/認証URL/他ユーザーIDが出力されない',
+      urlSecrets.every((secret) => !captured.includes(secret)),
+    )
+    check(
+      'SEC-E4-07（モック部分）表示文言・除去後URLへ認証URL全体/パラメータ値が含まれない',
+      surfaced.length > 0 &&
+        urlSecrets.every((secret) =>
+          surfaced.every((text) => !text.includes(secret)),
+        ),
+    )
   }
 
   // ---- SEC-E4-08: レート制限時は再試行案内のみで無限リトライしない ----
@@ -233,25 +437,47 @@ async function main() {
     )
   }
 
-  // ---- AUTH-15 / UI-E4-12・16・18: 起動順序とURL除去後の再利用 ----
+  // ---- AUTH-15 / UI-E4-12・16・18・20: 起動順序とURL除去後の再利用 ----
+  // いずれもモック部分の部分確認。実ブラウザでの再読み込み・実機表示は
+  // E4-8残しとし、ID全体のPASSとは扱わない。
   {
     const mainSource = readFileSync(path.join(process.cwd(), 'src/main.tsx'), 'utf8')
     const removeIndex = mainSource.indexOf('removeUrlAuthParams()')
     const renderIndex = mainSource.indexOf('createRoot(')
     check(
-      'UI-E4-18 URL認証パラメータ除去はReact描画開始より前に実行される',
+      'UI-E4-18（モック部分）URL認証パラメータ除去はReact描画開始より前に実行される',
       removeIndex !== -1 && renderIndex !== -1 && removeIndex < renderIndex,
+    )
+    // 除去完了前に購読・getSession・bootstrapを開始しないことの直接検査:
+    // main.tsx自体に購読/getSession/Orchestrator生成がなく、購読・初期化は
+    // 描画後のAuthProvider（useEffect内orchestrator.start）でのみ始まる。
+    const providerSource = readFileSync(
+      path.join(process.cwd(), 'src/auth/AuthProvider.tsx'),
+      'utf8',
+    )
+    check(
+      'UI-E4-18（モック部分）main.tsxで購読/getSession/bootstrapを開始しない',
+      !mainSource.includes('onAuthStateChange(') &&
+        !mainSource.includes('.getSession(') &&
+        !mainSource.includes('new AuthOrchestrator') &&
+        !mainSource.includes('getSupabaseClient('),
+    )
+    check(
+      'UI-E4-18（モック部分）購読・初期化開始は描画後のuseEffect内のみ',
+      providerSource.indexOf('useEffect(') !== -1 &&
+        providerSource.indexOf('orchestrator.start()') >
+          providerSource.indexOf('useEffect('),
     )
     const urlSource = readFileSync(
       path.join(process.cwd(), 'src/auth/urlAuthParams.ts'),
       'utf8',
     )
     check(
-      'AUTH-15 URL認証パラメータの値を永続ストレージへ保存しない',
+      'AUTH-15（モック部分）URL認証パラメータの値を永続ストレージへ保存しない',
       !urlSource.includes('localStorage') && !urlSource.includes('sessionStorage'),
     )
     check(
-      'AUTH-15 URL認証パラメータの値をログへ出さない',
+      'AUTH-15（モック部分）URL認証パラメータの値をログへ出さない',
       !urlSource.includes('console.'),
     )
     // 除去後のURLを再び処理しても変化せず、除去済み値が復活しない（再利用安全）
@@ -260,7 +486,7 @@ async function main() {
     )
     const twice = cleanUrlAuthParams(`https://example.com${once.url}`)
     check(
-      'UI-E4-12/16 URL除去は冪等で、除去後の再処理でも値が復活しない',
+      'UI-E4-12（モック部分）URL除去は冪等で、除去後の再処理でも値が復活しない',
       once.changed &&
         !once.url.includes(DUMMY_TOKEN) &&
         !twice.changed &&
@@ -268,9 +494,135 @@ async function main() {
         twice.url === once.url,
     )
     check(
-      'UI-E4-12/16 除去後も通常パラメータは保持される',
+      'UI-E4-12（モック部分）除去後も通常パラメータは保持される',
       once.url === '/recipe-lab/?section=top',
     )
+
+    // UI-E4-20: hash内のaccess_token/refresh_token/code（単独・組合せ・
+    // ルーター形式）を除去し、通常のアプリ用hashは保持する。
+    const hashCases: { href: string; expected: string }[] = [
+      {
+        href: `https://example.com/recipe-lab/#access_token=${DUMMY_TOKEN}&section=top`,
+        expected: '/recipe-lab/#section=top',
+      },
+      {
+        href: `https://example.com/recipe-lab/#refresh_token=${DUMMY_TOKEN}&section=top`,
+        expected: '/recipe-lab/#section=top',
+      },
+      {
+        href: `https://example.com/recipe-lab/#code=${DUMMY_CODE}&section=top`,
+        expected: '/recipe-lab/#section=top',
+      },
+      {
+        href:
+          `https://example.com/recipe-lab/#access_token=${DUMMY_TOKEN}` +
+          `&refresh_token=${DUMMY_TOKEN}&code=${DUMMY_CODE}&section=top`,
+        expected: '/recipe-lab/#section=top',
+      },
+      {
+        href:
+          `https://example.com/recipe-lab/#/recipes?access_token=${DUMMY_TOKEN}` +
+          `&refresh_token=${DUMMY_TOKEN}&code=${DUMMY_CODE}&section=top`,
+        expected: '/recipe-lab/#/recipes?section=top',
+      },
+    ]
+    check(
+      'UI-E4-20（モック部分）hash内access_token/refresh_token/codeを単独・組合せ・ルーター形式で除去し通常hashを保持する',
+      hashCases.every(({ href, expected }) => {
+        const cleaned = cleanUrlAuthParams(href)
+        return (
+          cleaned.hasAuthParams &&
+          cleaned.url === expected &&
+          !cleaned.url.includes(DUMMY_TOKEN) &&
+          !cleaned.url.includes(DUMMY_CODE)
+        )
+      }),
+    )
+    const normalHash = cleanUrlAuthParams(
+      'https://example.com/recipe-lab/#/recipes?section=top',
+    )
+    check(
+      'UI-E4-20（モック部分）通常のアプリ用hashは変更せず保持する',
+      !normalHash.changed &&
+        !normalHash.hasAuthParams &&
+        normalHash.url === '/recipe-lab/#/recipes?section=top',
+    )
+
+    // AUTH-15/UI-E4-12/16（モック部分）: 除去後URLでの再読み込み相当。
+    // 既存セッションなしではURL経由で認証されずログイン画面相当
+    // （signedOut）になり、DBは開かれない。購読→getSessionの順序も見る。
+    {
+      const { win, replaced } = fakeWindow(DUMMY_AUTH_URL)
+      const removed = removeUrlAuthParams(win)
+      const mock = mockOrchestrator(null)
+      const callsBeforeStart = mock.calls.length
+      await mock.orchestrator.start()
+      const snap = mock.orchestrator.getSnapshot()
+      check(
+        'AUTH-15（モック部分）除去後URLの再読み込み相当・セッションなしでは認証されずsignedOutになる',
+        removed.hasAuthParams &&
+          replaced.length === 1 &&
+          !replaced[0].includes(DUMMY_TOKEN) &&
+          snap.phase === 'signedOut' &&
+          snap.uid === null &&
+          snap.userData === null,
+      )
+      check(
+        'AUTH-15/UI-E4-12（モック部分）セッションなしではbootstrap・DBオープン・ログイン試行をしない',
+        mock.profileAttempts === 0 &&
+          mock.openDbAttempts === 0 &&
+          !mock.calls.includes('signInWithPassword'),
+      )
+      check(
+        'UI-E4-16/18（モック部分）URL除去の時点では購読/getSession未開始で、開始後は購読→getSessionの順',
+        callsBeforeStart === 0 &&
+          mock.calls.indexOf('subscribe') !== -1 &&
+          mock.calls.indexOf('subscribe') < mock.calls.indexOf('getSession'),
+      )
+    }
+
+    // AUTH-15/UI-E4-12/16（モック部分）: 既存セッションありでは通常復元し、
+    // INITIAL_SESSION/SIGNED_IN/getSession結果が重複・再入しても
+    // bootstrap（profiles取得・DBオープン）とDexie切替（世代）は一回だけ。
+    {
+      const { win } = fakeWindow(DUMMY_AUTH_URL)
+      removeUrlAuthParams(win)
+      const mock = mockOrchestrator(UID_SELF)
+      const startPromise = mock.orchestrator.start()
+      // getSession完了前にAuthイベントが重複して届く競合を再現する。
+      mock.emit('INITIAL_SESSION', UID_SELF)
+      mock.emit('SIGNED_IN', UID_SELF)
+      await startPromise
+      await flush()
+      // 初期化完了後の重複イベントでも再初期化しない。
+      mock.emit('INITIAL_SESSION', UID_SELF)
+      mock.emit('SIGNED_IN', UID_SELF)
+      mock.emit('TOKEN_REFRESHED', UID_SELF)
+      await flush()
+      const snap = mock.orchestrator.getSnapshot()
+      check(
+        'AUTH-15（モック部分）除去後URLの再読み込み相当・既存セッションありでは通常復元する',
+        snap.phase === 'ready' &&
+          snap.uid === UID_SELF &&
+          snap.userData?.profileVerified === true,
+      )
+      check(
+        'UI-E4-12/16（モック部分）Authイベント重複・再入でもbootstrapは一回だけ（profiles/DBオープン各1回）',
+        mock.profileAttempts === 1 && mock.openDbAttempts === 1,
+      )
+      check(
+        'UI-E4-12（モック部分）Authイベント重複でもDexie切替は一回だけ（世代1）',
+        mock.sessionManager.generation === 1 &&
+          mock.sessionManager.connectedUid === UID_SELF,
+      )
+      check(
+        'UI-E4-16（モック部分）購読開始後にgetSessionが呼ばれ並行開始しない',
+        mock.calls.indexOf('subscribe') !== -1 &&
+          mock.calls.indexOf('subscribe') < mock.calls.indexOf('getSession') &&
+          mock.calls.filter((c) => c === 'getSession').length === 1,
+      )
+      await mock.orchestrator.signOut()
+    }
   }
 
   console.log(`e4-security-checks: ${passed} passed, ${failed} failed`)
