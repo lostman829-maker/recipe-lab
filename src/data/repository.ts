@@ -10,7 +10,7 @@
 // - 論理削除済みは通常表示から除外する。集計でも除外する。
 // - スナップショットJSONは書き換えず、そのまま画面用に渡す。
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { liveQuery } from 'dexie'
 import { COOKING_METHODS, DISH_TYPES, GENRES, researchStatusLabel } from '../masters'
 import type { ResearchStatus } from '../types'
@@ -217,8 +217,13 @@ export class ReadRepository {
   }
 
   /**
-   * Dexieのマスタを読む。Dexieが空（いずれかの種別が0件）の場合だけ
-   * 固定マスタをフォールバックとして返し、取得元を区別する。
+   * Dexieのマスタを読む。第7.2節どおりDexieを優先し、3種すべてが
+   * 0件（Dexieが完全に空）の場合だけ固定マスタをフォールバックとして
+   * 返し、取得元を区別する。一部種別だけ0件の部分欠損では、残りの
+   * ローカルマスタ（未知コードを含む）を固定マスタで全置換せず、
+   * ローカル値をそのまま返す。欠けた種別のコードはラベル解決時に
+   * コードのまま表示される。putMastersはトランザクション内で
+   * 入れ替えるため、部分欠損は通常発生しない想定である。
    */
   async getMasters(): Promise<{ masters: Masters; source: 'local' | 'fixed' }> {
     const [genres, dishTypes, methods] = await Promise.all([
@@ -226,7 +231,7 @@ export class ReadRepository {
       this.db.dish_types.orderBy('sort_order').toArray(),
       this.db.cooking_methods.orderBy('sort_order').toArray(),
     ])
-    if (genres.length === 0 || dishTypes.length === 0 || methods.length === 0) {
+    if (genres.length === 0 && dishTypes.length === 0 && methods.length === 0) {
       return { masters: fixedMasters(), source: 'fixed' }
     }
     const strip = (rows: typeof genres): MasterRow[] =>
@@ -253,10 +258,50 @@ export class ReadRepository {
   }
 }
 
+/** 購読の所有者（uid＋世代）。世代が進んだら旧購読の結果は無効になる。 */
+export interface DexieQueryIdentity {
+  uid: string
+  generation: number
+}
+
+/** uid／世代付きで保持する購読結果。 */
+export interface DexieQueryValue<T> {
+  identity: DexieQueryIdentity
+  value: T
+}
+
+/**
+ * 購読開始時に捕捉したidentityが現在のidentityと一致するか（第7.3節）。
+ * 遅延通知が世代切替後に届いた場合はfalseとなり、結果は破棄される。
+ */
+export function isDexieQueryIdentityCurrent(
+  captured: DexieQueryIdentity,
+  current: DexieQueryIdentity,
+): boolean {
+  return captured.uid === current.uid && captured.generation === current.generation
+}
+
+/**
+ * 保持中の値が現在のuid／世代のものの場合だけ返す。
+ * 世代切替直後で新購読の結果がまだ来ていない間はundefinedとなり、
+ * 旧世代の値を表示し続けない。
+ */
+export function selectDexieQueryValue<T>(
+  tagged: DexieQueryValue<T> | undefined,
+  current: DexieQueryIdentity,
+): T | undefined {
+  if (!tagged) return undefined
+  return isDexieQueryIdentityCurrent(tagged.identity, current)
+    ? tagged.value
+    : undefined
+}
+
 /**
  * Dexie購読Hook（liveQueryの小さなラッパー。新規ライブラリは追加しない）。
- * 購読開始時のuidと世代を保持し、結果を受け取る直前に照合する。
- * 不一致なら結果を破棄する。ログアウト／切替時は購読を解除する。
+ * 購読開始時のuidと世代を保持し、結果を受け取る直前に最新のuid／世代
+ * （refで追跡）と照合する。不一致なら結果を破棄する。値はuid／世代付き
+ * で保持し、現在の組み合わせと一致しない古い値は返さない。
+ * ログアウト／切替時は購読を解除する。
  * 初期値はundefined（呼び出し側は既存ローカルデータの即時表示と
  * スケルトン表示を区別する）。
  */
@@ -266,16 +311,21 @@ export function useDexieQuery<T>(
   query: () => Promise<T>,
   deps: readonly unknown[],
 ): T | undefined {
-  const [value, setValue] = useState<T | undefined>(undefined)
+  const [tagged, setTagged] = useState<DexieQueryValue<T> | undefined>(undefined)
+  // 最新のuid／世代。購読コールバックのクロージャ値ではなくこちらと
+  // 照合することで、世代切替後の遅延通知を破棄できる。
+  const latestIdentityRef = useRef<DexieQueryIdentity>({ uid, generation })
   useEffect(() => {
-    const capturedUid = uid
-    const capturedGeneration = generation
+    latestIdentityRef.current = { uid, generation }
+  }, [uid, generation])
+  useEffect(() => {
+    const captured: DexieQueryIdentity = { uid, generation }
     let active = true
     const subscription = liveQuery(query).subscribe({
       next: (result) => {
         if (!active) return
-        if (capturedUid !== uid || capturedGeneration !== generation) return
-        setValue(result)
+        if (!isDexieQueryIdentityCurrent(captured, latestIdentityRef.current)) return
+        setTagged({ identity: captured, value: result })
       },
       error: () => {
         // 読み取り失敗時は既存表示を消さない。同期状態側で通知する。
@@ -285,8 +335,9 @@ export function useDexieQuery<T>(
       active = false
       subscription.unsubscribe()
     }
-    // depsは呼び出し側が指定する再購読条件（uid・generationを含む想定）。
+    // depsは呼び出し側が指定する再購読条件。uid・generationの変更でも
+    // 必ず再購読するようHook側でも依存に含める。
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, deps)
-  return value
+  }, [uid, generation, ...deps])
+  return selectDexieQueryValue(tagged, { uid, generation })
 }

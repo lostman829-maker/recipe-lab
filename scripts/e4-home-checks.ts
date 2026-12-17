@@ -12,10 +12,13 @@ import {
   type OrchestratorClient,
 } from '../src/auth/authOrchestrator'
 import { SessionManager } from '../src/data/session'
-import { DexieChangeStore, type RecipeDb } from '../src/data/db'
+import { DexieChangeStore, RecipeDb } from '../src/data/db'
 import {
   buildHomeData,
   fixedMasters,
+  isDexieQueryIdentityCurrent,
+  ReadRepository,
+  selectDexieQueryValue,
   validateMasters,
   type Masters,
 } from '../src/data/repository'
@@ -221,6 +224,81 @@ async function main() {
     const unknown = fixedMasters()
     unknown.genres = [...unknown.genres, { code: 'new_genre', label: '新ジャンル', sort_order: 99 }]
     check('マスタ検証 未知コードは保持して妥当', validateMasters(unknown))
+  }
+
+  // ---- useDexieQueryの世代照合（第7.3節、R1新規-1） ----
+  {
+    const captured = { uid: 'u1', generation: 1 }
+    check('世代照合 同一uid・同一世代は現在として受け付ける',
+      isDexieQueryIdentityCurrent(captured, { uid: 'u1', generation: 1 }))
+    check('世代照合 同一uidでも世代が進んだら遅延通知を破棄する',
+      !isDexieQueryIdentityCurrent(captured, { uid: 'u1', generation: 2 }))
+    check('世代照合 uid切替後の遅延通知を破棄する',
+      !isDexieQueryIdentityCurrent(captured, { uid: 'u2', generation: 1 }))
+    // 購読解除前後に旧世代の通知が届いて保持されても、現在の世代では返さない
+    const stale = { identity: captured, value: '旧世代の値' }
+    check('世代照合 旧世代の保持値は現在の世代で返さない',
+      selectDexieQueryValue(stale, { uid: 'u1', generation: 2 }) === undefined)
+    check('世代照合 現在の世代の保持値は返す',
+      selectDexieQueryValue(stale, { uid: 'u1', generation: 1 }) === '旧世代の値')
+    check('世代照合 未取得（undefined）はそのままundefined',
+      selectDexieQueryValue(undefined, { uid: 'u1', generation: 1 }) === undefined)
+    const repositorySource = readFileSync(
+      path.join(process.cwd(), 'src/data/repository.ts'), 'utf8')
+    check('世代照合 Hookは最新identity refと照合してから反映する',
+      repositorySource.includes('latestIdentityRef') &&
+        repositorySource.includes(
+          'isDexieQueryIdentityCurrent(captured, latestIdentityRef.current)'))
+    check('世代照合 Hookはuid／世代付きで保持し古い値を返さない',
+      repositorySource.includes('selectDexieQueryValue(tagged, { uid, generation })'))
+  }
+
+  // ---- getMastersの空／部分欠損／完全（第7.2節、R1新規-2） ----
+  {
+    const emptyDb = new RecipeDb(nextUid())
+    await emptyDb.open()
+    const emptyResult = await new ReadRepository(emptyDb).getMasters()
+    check('マスタ Dexieが完全に空の場合だけ固定マスタを使う',
+      emptyResult.source === 'fixed' &&
+        emptyResult.masters.genres.length === 8 &&
+        emptyResult.masters.dish_types.length === 9 &&
+        emptyResult.masters.cooking_methods.length === 11)
+    emptyDb.close()
+
+    const partialDb = new RecipeDb(nextUid())
+    await partialDb.open()
+    // genresだけ存在し、未知コードを含む。残り2種は0件（部分欠損）
+    await partialDb.genres.bulkAdd([
+      { code: 'washoku', label: 'サーバーの和食', sort_order: 1, kind: 'genres' as const },
+      { code: 'server_only_genre', label: 'サーバー限定ジャンル', sort_order: 99, kind: 'genres' as const },
+    ])
+    const partialResult = await new ReadRepository(partialDb).getMasters()
+    check('マスタ 部分欠損では固定マスタへ全置換しない',
+      partialResult.source === 'local' &&
+        partialResult.masters.genres.length === 2 &&
+        partialResult.masters.dish_types.length === 0 &&
+        partialResult.masters.cooking_methods.length === 0)
+    check('マスタ 部分欠損でも未知コードとサーバーラベルを保持する',
+      partialResult.masters.genres.some(
+        (g) => g.code === 'server_only_genre' && g.label === 'サーバー限定ジャンル') &&
+        partialResult.masters.genres.some(
+          (g) => g.code === 'washoku' && g.label === 'サーバーの和食'))
+    partialDb.close()
+
+    const fullDb = new RecipeDb(nextUid())
+    await fullDb.open()
+    const full = fixedMasters()
+    await fullDb.genres.bulkAdd(full.genres.map((r) => ({ ...r, kind: 'genres' as const })))
+    await fullDb.dish_types.bulkAdd(full.dish_types.map((r) => ({ ...r, kind: 'dish_types' as const })))
+    await fullDb.cooking_methods.bulkAdd(
+      full.cooking_methods.map((r) => ({ ...r, kind: 'cooking_methods' as const })))
+    const fullResult = await new ReadRepository(fullDb).getMasters()
+    check('マスタ 完全なローカルマスタはlocalとしてそのまま返す',
+      fullResult.source === 'local' &&
+        fullResult.masters.genres.length === 8 &&
+        fullResult.masters.dish_types.length === 9 &&
+        fullResult.masters.cooking_methods.length === 11)
+    fullDb.close()
   }
 
   // ---- SyncController（第7.5節） ----
