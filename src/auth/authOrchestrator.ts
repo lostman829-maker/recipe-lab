@@ -25,8 +25,13 @@
 // 表示ではマスタ取得・同期を行わず、オンライン復帰後のprofiles確認
 // を経て手順7以降を実行する（第4.5節）。
 //
+// E4-8: パスワード再設定フロー（承認済み設計v0.4）。再設定モードは
+// 13状態へ追加しない独立モードとし、claim・セッション同一性確認・
+// bootstrap抑止・サインアウト共通関数をここへ集約する。
+//
 // 秘密情報: パスワード・トークンを保持・記録しない。セッション
 // オブジェクトはuid確定に必要な user.id / user.email のみ読み取る。
+// code候補・claimはメモリ内のみで保持し、永続化・記録しない。
 
 import {
   canTransitionAuthPhase,
@@ -35,7 +40,17 @@ import {
   type AuthPhase,
   type ClassifiedAuthError,
 } from './authState'
-import { performSignIn, type SignInResult } from './signIn'
+import { isValidEmailInput, performSignIn, type SignInResult } from './signIn'
+import {
+  createWebAuthMutationLock,
+  type AuthMutationLock,
+} from './authMutationLock'
+import {
+  BOOTSTRAP_SUPPRESSION_KEY,
+  createPasswordResetStorage,
+  isPasswordResetRequestValid,
+  type PasswordResetStorage,
+} from './passwordResetStorage'
 import {
   DexieChangeStore,
   DexieDraftStore,
@@ -104,21 +119,88 @@ export interface AuthSnapshot {
   userData: UserData | null
   /** ブラウザのオンライン状態（第7.5節の状態表示「オフライン」用）。 */
   online: boolean
+  /** パスワード再設定の独立モード状態（設計v0.4第5.2節）。 */
+  passwordReset: PasswordResetSnapshot
 }
+
+/** 再設定モード（通常の認証フェーズとは独立）。 */
+export type PasswordResetMode =
+  | 'none'
+  | 'exchanging'
+  | 'recovery'
+  | 'completing'
+  | 'suppressed'
+  | 'notice'
+
+export interface PasswordResetSnapshot {
+  mode: PasswordResetMode
+  /** 固定文言のみ（生エラー・コードは含めない）。 */
+  message: string | null
+  busy: boolean
+  /** 更新成功後のサインアウト再試行が可能か。 */
+  canRetrySignOut: boolean
+}
+
+export const RESET_SENT_MESSAGE =
+  '登録されているメールアドレスの場合、再設定用のメールを送信しました。メールを確認してください。'
+export const RESET_RATE_LIMIT_MESSAGE =
+  'しばらく時間をおいてから、もう一度お試しください。'
+export const RESET_GENERIC_FAILURE_MESSAGE =
+  'パスワード再設定の手続きを完了できませんでした。最初からやり直してください。'
+export const RESET_LOCK_UNAVAILABLE_MESSAGE =
+  'このブラウザでは手続きを完了できません。Safariを最新にして、メールのリンクを開き直してください。'
+export const RESET_BUSY_MESSAGE = '別のタブで手続き中です。そのタブで完了してください。'
+export const RESET_SUPPRESSED_MESSAGE =
+  '別のタブでパスワード再設定の手続き中です。そのタブで完了するか、手続きを中断してください。'
+export const RESET_COMPLETED_MESSAGE =
+  'パスワードを変更しました。新しいパスワードでログインしてください。'
+export const RESET_UPDATE_FAILURE_MESSAGE =
+  'パスワードを変更できませんでした。もう一度お試しください。'
+export const RESET_INPUT_MESSAGE =
+  '新しいパスワードは8文字以上で、確認用と一致させてください。'
+
+export type PasswordResetRequestResult =
+  | { status: 'sent'; message: string }
+  | { status: 'inputError'; message: string }
+  | { status: 'rateLimited'; message: string }
+  | { status: 'busy'; message: string }
+  | { status: 'unavailable'; message: string }
+  | { status: 'error'; message: string }
+
+export type PasswordUpdateResult =
+  | { status: 'completed'; message: string }
+  | { status: 'cancelled' }
+  | { status: 'inputError'; message: string }
+  | { status: 'error'; message: string }
+  | { status: 'signOutRetry'; message: string }
+  | { status: 'suppressed'; message: string }
+  | { status: 'busy'; message: string }
 
 /** Orchestratorが使うクライアント形状（モック注入用に最小化）。 */
 export interface OrchestratorClient {
   auth: {
     getSession(): Promise<{
-      data: { session: { user: { id: string; email?: string | null } } | null }
+      data: { session: { user: { id?: string; email?: string | null } } | null }
       error: unknown
     }>
     onAuthStateChange(
       callback: (
         event: string,
-        session: { user: { id: string; email?: string | null } } | null,
+        session: { user: { id?: string; email?: string | null } } | null,
       ) => void,
     ): { data: { subscription: { unsubscribe(): void } } }
+    resetPasswordForEmail?(
+      email: string,
+      options: { redirectTo: string },
+    ): Promise<{ data: unknown; error: unknown }>
+    exchangeCodeForSession?(code: string): Promise<{
+      data: { session: { user: { id?: string; email?: string | null } } | null }
+      error: unknown
+    }>
+    updateUser?(attributes: { password: string }): Promise<{
+      data: unknown
+      error: unknown
+    }>
     signInWithPassword(credentials: { email: string; password: string }): Promise<{
       data: { user: { id: string } | null; session: unknown }
       error: unknown
@@ -159,6 +241,16 @@ export interface AuthOrchestratorDeps {
   now?: () => number
   /** 書き込み通信口（既定はSupabaseクライアント）。テストで差し替え可能。 */
   writeTransport?: WriteTransport
+  /** 起動前処理でURLから取り込んだQuery code候補（メモリ内のみ）。 */
+  passwordResetCode?: string | null
+  /** 認証変更ロック（既定はWeb Locks）。テストで差し替え可能。 */
+  authMutationLock?: AuthMutationLock
+  /** 要求フラグ／抑止マーカー保存口。テストで差し替え可能。 */
+  passwordResetStorage?: PasswordResetStorage
+  /** 再設定メールの着地URL（既定は現在の公開URL）。 */
+  passwordResetRedirectTo?: string
+  /** claim識別子の生成口。テストで差し替え可能。 */
+  randomId?: () => string
 }
 
 /**
@@ -174,7 +266,31 @@ export type SyncTriggerReason = 'visible' | 'focus' | 'online' | 'manual'
 /** profiles再試行間隔（第4.4.1節: 初回＋最大3回、1秒→2秒→4秒）。 */
 export const PROFILE_RETRY_DELAYS_MS: readonly number[] = [1000, 2000, 4000]
 
-type SessionLike = { user: { id: string; email?: string | null } } | null
+type SessionLike = { user: { id?: string; email?: string | null } } | null
+
+type ClaimState = 'exchanging' | 'recovery' | 'completing' | 'failed' | 'done'
+
+/**
+ * 一時claim（設計v0.4第5.3節）。メモリ内のみで保持し、永続化しない。
+ * code・メールアドレス・トークン値は保持しない。
+ */
+interface PasswordResetClaim {
+  claimId: string
+  generation: number
+  requestedAt: number
+  claimedAt: number
+  state: ClaimState
+  /** 交換結果／同一claimイベントで観測した対象ユーザーID。 */
+  observedUid: string | null
+  /** 観測したセッションへのメモリ内参照（取得元は交換結果と同一claimイベントのみ）。 */
+  sessionRef: SessionLike
+  /** 別ユーザーイベント・SIGNED_OUT等で同一性が崩れたか。 */
+  identityBroken: boolean
+  passwordUpdated: boolean
+  finishIntent: 'completed' | 'cancelled'
+  /** ロック保持コールバックを終了させる解決関数。 */
+  finish: () => void
+}
 
 function errorStatus(error: unknown): number | undefined {
   if (typeof error === 'object' && error !== null && 'status' in error) {
@@ -195,6 +311,18 @@ export class AuthOrchestrator {
   private readonly syncRunner: (db: RecipeDb, uid: string) => Promise<SyncCycleResult>
   private readonly now: () => number
   private readonly writeTransport: WriteTransport
+  private readonly resetLock: AuthMutationLock
+  private readonly resetStorage: PasswordResetStorage
+  private readonly resetRedirectTo: string
+  private readonly randomId: () => string
+  /** URLから取り込んだcode候補（メモリ内のみ。交換・破棄で消す）。 */
+  private codeCandidate: string | null
+  private claim: PasswordResetClaim | null = null
+  private claimGeneration = 0
+  private exchangeInFlight: Promise<void> | null = null
+  private sendingReset = false
+  /** 自分が呼んだsignOutに伴うSIGNED_OUTでteardownしないための印。 */
+  private suppressSignedOutTeardown = false
   /** 画面復帰・フォーカス自動同期の最終試行時刻（共通で一本化）。 */
   private lastAutoSyncAttemptAt: number | null = null
   /** マスタ＋同期の再実行（retrySync）の多重実行防止。 */
@@ -207,6 +335,7 @@ export class AuthOrchestrator {
     error: null,
     userData: null,
     online: true,
+    passwordReset: { mode: 'none', message: null, busy: false, canRetrySignOut: false },
   }
   private readonly listeners = new Set<() => void>()
 
@@ -233,6 +362,20 @@ export class AuthOrchestrator {
       deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)))
     this.beforeTeardown = deps.beforeTeardown
     this.now = deps.now ?? (() => Date.now())
+    this.resetLock = deps.authMutationLock ?? createWebAuthMutationLock()
+    this.resetStorage = deps.passwordResetStorage ?? createPasswordResetStorage()
+    this.resetRedirectTo =
+      deps.passwordResetRedirectTo ??
+      (typeof window !== 'undefined'
+        ? `${window.location.origin}${window.location.pathname}`
+        : '')
+    this.randomId =
+      deps.randomId ??
+      (() =>
+        typeof crypto !== 'undefined' && 'randomUUID' in crypto
+          ? crypto.randomUUID()
+          : `${this.now()}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`)
+    this.codeCandidate = deps.passwordResetCode ?? null
     this.writeTransport =
       deps.writeTransport ??
       createSupabaseWriteTransport(deps.client as unknown as SupabaseClient)
@@ -268,6 +411,127 @@ export class AuthOrchestrator {
     for (const listener of this.listeners) listener()
   }
 
+
+  private setReset(patch: Partial<PasswordResetSnapshot>): void {
+    this.setSnapshot({
+      passwordReset: { ...this.snapshot.passwordReset, ...patch },
+    })
+  }
+
+  private hasSuppressionMarker(): boolean {
+    return this.resetStorage.readMarker() !== null
+  }
+
+  /**
+   * サインアウト共通関数（設計v0.4第5.6節）。SDKのsignOutを呼ぶのは
+   * ここだけであり、scopeは引数で受け取らず常に現在の端末のみとする。
+   */
+  private async signOutLocal(): Promise<boolean> {
+    this.suppressSignedOutTeardown = true
+    try {
+      const result = await this.client.auth.signOut({ scope: 'local' })
+      return !result.error
+    } catch {
+      return false
+    } finally {
+      this.suppressSignedOutTeardown = false
+    }
+  }
+
+  /** セッション存在確認（同一性の証明には使わない。第5.5節）。 */
+  private async fetchSession(): Promise<SessionLike> {
+    const result = await this.client.auth.getSession()
+    if (result.error) throw result.error
+    return result.data.session
+  }
+
+  private async drainEvents(): Promise<void> {
+    let queue = this.eventQueue
+    await queue
+    while (queue !== this.eventQueue) {
+      queue = this.eventQueue
+      await queue
+    }
+  }
+
+  /**
+   * claimへのセッション観測（取得元は交換結果と同一claimイベントのみ）。
+   * 別ユーザーの観測は同一性「不一致」として記録する。
+   */
+  private observeClaimSession(claim: PasswordResetClaim, session: SessionLike): void {
+    const uid = session?.user.id
+    if (!uid) {
+      claim.identityBroken = true
+      return
+    }
+    if (claim.observedUid === null) {
+      claim.observedUid = uid
+      claim.sessionRef = session
+      return
+    }
+    if (uid !== claim.observedUid) {
+      claim.identityBroken = true
+      return
+    }
+    claim.sessionRef = session
+  }
+
+  private claimIdentity(
+    claim: PasswordResetClaim,
+  ): 'matched' | 'mismatched' | 'unknown' {
+    if (claim.identityBroken) return 'mismatched'
+    if (claim.observedUid !== null && claim.sessionRef !== null) return 'matched'
+    return 'unknown'
+  }
+
+  /** claimを破棄してロック保持コールバックを終了させる。 */
+  private finishClaim(claim: PasswordResetClaim): void {
+    if (this.claim === claim) this.claim = null
+    claim.finish()
+  }
+
+  /**
+   * 同一性不一致・確認不能時の安全中止。updateUserも自動サインアウトも
+   * 行わず、マーカーを残して抑止表示へ進む（第5.5節）。
+   */
+  private finishClaimToSuppressed(claim: PasswordResetClaim): void {
+    claim.state = 'failed'
+    this.setReset({
+      mode: 'suppressed',
+      message: RESET_SUPPRESSED_MESSAGE,
+      busy: false,
+      canRetrySignOut: false,
+    })
+    this.finishClaim(claim)
+  }
+
+  /**
+   * storageイベント（別タブのマーカー変化）への対応。新規-1:
+   * 起動済みタブでもマーカー検知時点で新規同期・取得を開始せず
+   * 抑止表示へ切り替える。マーカー消去時は抑止を解く。
+   */
+  handleStorageEvent(key: string | null): void {
+    if (key !== null && key !== BOOTSTRAP_SUPPRESSION_KEY) return
+    if (this.claim) return
+    if (this.hasSuppressionMarker()) {
+      if (this.snapshot.passwordReset.mode !== 'suppressed') {
+        this.setReset({
+          mode: 'suppressed',
+          message: RESET_SUPPRESSED_MESSAGE,
+          busy: false,
+          canRetrySignOut: false,
+        })
+      }
+      return
+    }
+    if (this.snapshot.passwordReset.mode === 'suppressed') {
+      this.setReset({ mode: 'none', message: null, busy: false, canRetrySignOut: false })
+      if (!this.snapshot.userData && this.snapshot.phase !== 'ready' && this.snapshot.phase !== 'readyStale') {
+        this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null })
+      }
+    }
+  }
+
   /**
    * 起動。購読開始を完了させてからgetSession()を実行する（並行開始
    * しない）。StrictModeの二重Effectや再マウントでも多重初期化しない
@@ -282,18 +546,92 @@ export class AuthOrchestrator {
       })
       this.subscription = data.subscription
       if (this.snapshot.phase !== 'booting') return
+      // E4-8: code候補がある場合は交換判定を先に行う。交換へ進んだ
+      // 場合は再設定モード確定まで、進まなかった場合は通常起動へ接続する。
+      if (this.codeCandidate !== null) {
+        const code = this.codeCandidate
+        this.codeCandidate = null
+        const outcome = await this.beginCodeExchange(code)
+        if (outcome === 'handled') return
+        if (this.snapshot.phase !== 'booting') return
+      }
       let session: SessionLike = null
       try {
-        const result = await this.client.auth.getSession()
-        if (result.error) throw result.error
-        session = result.data.session
+        session = await this.fetchSession()
       } catch (error) {
         this.handleGetSessionError(error)
         return
       }
+      // bootstrap抑止マーカー確認（第5.5節）。マーカーがある間は
+      // セッションがあっても業務初期化へ進まない。
+      if (this.hasSuppressionMarker()) {
+        if (session) {
+          this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null })
+          this.setReset({
+            mode: 'suppressed',
+            message: RESET_SUPPRESSED_MESSAGE,
+            busy: false,
+            canRetrySignOut: false,
+          })
+          return
+        }
+        // 新規-2: マーカーあり・セッションなし。ロック保持中に
+        // セッション不在を再確認してからマーカーを消去し、ログイン画面へ。
+        // 確認なし・ロックなしでは消さない。
+        const cleared = await this.cleanupResidualMarker()
+        if (cleared) {
+          this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
+          this.setReset({ mode: 'none', message: null, busy: false, canRetrySignOut: false })
+        } else {
+          this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null })
+          this.setReset({
+            mode: 'suppressed',
+            message: RESET_SUPPRESSED_MESSAGE,
+            busy: false,
+            canRetrySignOut: false,
+          })
+        }
+        return
+      }
+      await this.cleanupExpiredRequest()
       await this.handleSession(session)
     })()
     return this.startPromise
+  }
+
+  /**
+   * 残留マーカーの掃除（新規-2）。ロック保持中にマーカーとセッション
+   * 不在を再確認できた場合だけ消去する。
+   */
+  private async cleanupResidualMarker(): Promise<boolean> {
+    if (!this.resetLock.isAvailable()) return false
+    const result = await this.resetLock.runExclusive(async () => {
+      if (!this.hasSuppressionMarker()) return true
+      let session: SessionLike = null
+      try {
+        session = await this.fetchSession()
+      } catch {
+        return false
+      }
+      if (session) return false
+      this.resetStorage.clearMarker()
+      return true
+    })
+    return result.status === 'acquired' && result.value
+  }
+
+  /** 期限切れ要求フラグの消去（第6.1節。取得できない場合は持ち越し）。 */
+  private async cleanupExpiredRequest(): Promise<void> {
+    const request = this.resetStorage.readRequest()
+    if (request === null) return
+    if (isPasswordResetRequestValid(request, this.now())) return
+    if (!this.resetLock.isAvailable()) return
+    await this.resetLock.runExclusive(async () => {
+      const current = this.resetStorage.readRequest()
+      if (current !== null && !isPasswordResetRequestValid(current, this.now())) {
+        this.resetStorage.clearRequest()
+      }
+    })
   }
 
   /** 購読を解除する（状態・接続は保持。再startで購読だけ張り直す）。 */
@@ -386,12 +724,50 @@ export class AuthOrchestrator {
   }
 
   private async handleEvent(event: string, session: SessionLike): Promise<void> {
+    // E4-8: claim保持中は認証イベントを通常初期化へ流さず、同一claimの
+    // 観測として記録する（第5.3節）。bootstrap・同期は開始しない。
+    const claim = this.claim
+    if (claim) {
+      switch (event) {
+        case 'PASSWORD_RECOVERY':
+        case 'SIGNED_IN':
+        case 'INITIAL_SESSION':
+        case 'TOKEN_REFRESHED':
+        case 'USER_UPDATED':
+          if (session) this.observeClaimSession(claim, session)
+          return
+        case 'SIGNED_OUT':
+          if (this.suppressSignedOutTeardown) return
+          // claim対象セッションの失効か確定できないため同一性不一致とし、
+          // updateUser・自動サインアウトを行わず抑止表示へ（第5.5節）。
+          claim.identityBroken = true
+          if (claim.state === 'recovery' || claim.state === 'completing') {
+            this.finishClaimToSuppressed(claim)
+          }
+          return
+        default:
+          return
+      }
+    }
     switch (event) {
       case 'INITIAL_SESSION':
       case 'SIGNED_IN':
+        if (this.hasSuppressionMarker()) {
+          // マーカーがある間はbootstrapを開始しない（第5.5節）。
+          if (this.snapshot.passwordReset.mode !== 'suppressed') {
+            this.setReset({
+              mode: 'suppressed',
+              message: RESET_SUPPRESSED_MESSAGE,
+              busy: false,
+              canRetrySignOut: false,
+            })
+          }
+          return
+        }
         await this.handleSession(session)
         return
       case 'TOKEN_REFRESHED': {
+        if (this.hasSuppressionMarker()) return
         const uid = session?.user.id
         if (!uid) return
         if (uid !== this.snapshot.uid) {
@@ -406,6 +782,7 @@ export class AuthOrchestrator {
         return
       }
       case 'USER_UPDATED': {
+        if (this.hasSuppressionMarker()) return
         const uid = session?.user.id
         if (!uid || uid !== this.snapshot.uid) return
         if (this.snapshot.userData?.profileVerified) {
@@ -414,12 +791,24 @@ export class AuthOrchestrator {
         return
       }
       case 'SIGNED_OUT':
-        if (this.signingOut) return
+        if (this.signingOut || this.suppressSignedOutTeardown) return
+        if (this.snapshot.passwordReset.mode === 'suppressed' && this.hasSuppressionMarker()) {
+          return
+        }
         await this.teardownToSignedOut(null)
         return
       case 'PASSWORD_RECOVERY':
-        // E4では再設定機能を実装していない。通常セッションとして扱わず
-        // 初期化を開始しない（第4.6節）。
+        // claimなしのイベントでは再設定モード・bootstrapへ入らず、
+        // 自動サインアウトもしない（第5.3節）。
+        if (this.hasSuppressionMarker()) {
+          this.setReset({
+            mode: 'suppressed',
+            message: RESET_SUPPRESSED_MESSAGE,
+            busy: false,
+            canRetrySignOut: false,
+          })
+          return
+        }
         if (this.snapshot.phase === 'booting') {
           this.setSnapshot({ phase: 'signedOut', uid: null, userData: null })
         }
@@ -444,7 +833,9 @@ export class AuthOrchestrator {
       }
       return
     }
+    if (this.claim || this.hasSuppressionMarker()) return
     const uid = session.user.id
+    if (!uid) return
     const email = session.user.email ?? null
     if (uid === this.snapshot.uid && this.snapshot.userData?.profileVerified) {
       return // 既に同じuidで初期化済み。再初期化しない。
@@ -558,7 +949,9 @@ export class AuthOrchestrator {
         this.snapshot.uid === uid &&
         this.snapshot.userData?.profileVerified === true &&
         this.isOnline() &&
-        !this.signingOut,
+        !this.signingOut &&
+        this.claim === null &&
+        !this.hasSuppressionMarker(),
     })
     const writeCommands = new WriteCommands({
       uid,
@@ -570,7 +963,9 @@ export class AuthOrchestrator {
       canWrite: () =>
         this.snapshot.uid === uid &&
         this.snapshot.userData?.profileVerified === true &&
-        !this.signingOut,
+        !this.signingOut &&
+        this.claim === null &&
+        !this.hasSuppressionMarker(),
       isOnline: () => this.isOnline(),
       isCurrent: () =>
         generation === this.initGeneration &&
@@ -675,6 +1070,7 @@ export class AuthOrchestrator {
   async retrySync(): Promise<void> {
     const { uid, userData } = this.snapshot
     if (!uid || !userData?.profileVerified || this.signingOut) return
+    if (this.claim || this.hasSuppressionMarker()) return
     if (this.syncRetryInFlight) return this.syncRetryInFlight
     const generation = this.initGeneration
     const promise = (async () => {
@@ -718,6 +1114,7 @@ export class AuthOrchestrator {
   async manualSync(): Promise<void> {
     const { uid, userData, phase } = this.snapshot
     if (!uid || !userData?.profileVerified || this.signingOut) return
+    if (this.claim || this.hasSuppressionMarker()) return
     if (!this.isOnline()) return
     if (phase !== 'ready' && phase !== 'readyStale') return
     if (userData.dataStatus.masterError !== null) {
@@ -739,6 +1136,7 @@ export class AuthOrchestrator {
   async handleSyncTrigger(reason: 'visible' | 'focus'): Promise<void> {
     const { uid, userData, phase } = this.snapshot
     if (!uid || !userData?.profileVerified || this.signingOut) return
+    if (this.claim || this.hasSuppressionMarker()) return
     if (!this.isOnline()) return
     if (phase !== 'ready' && phase !== 'readyStale') return
     if (userData.syncController.getState().status === 'syncing') return
@@ -835,9 +1233,472 @@ export class AuthOrchestrator {
     })
   }
 
+  /**
+   * 再設定メール送信（第5.1・6.1・7.1節）。ロック取得後に送信し、
+   * 成功応答の場合だけ要求フラグを作成・上書きする。ロック取得失敗時は
+   * 送信自体を開始せず、既存フラグも変更しない。
+   */
+  async requestPasswordReset(emailInput: string): Promise<PasswordResetRequestResult> {
+    if (!isValidEmailInput(emailInput)) {
+      return { status: 'inputError', message: 'メールアドレスを確認してください。' }
+    }
+    if (this.claim || this.sendingReset || this.signingOut || this.snapshot.phase === 'authenticating') {
+      return { status: 'busy', message: RESET_BUSY_MESSAGE }
+    }
+    if (this.hasSuppressionMarker()) {
+      this.setReset({ mode: 'suppressed', message: RESET_SUPPRESSED_MESSAGE, busy: false, canRetrySignOut: false })
+      return { status: 'busy', message: RESET_SUPPRESSED_MESSAGE }
+    }
+    if (!this.resetLock.isAvailable() || !this.client.auth.resetPasswordForEmail) {
+      return { status: 'unavailable', message: RESET_LOCK_UNAVAILABLE_MESSAGE }
+    }
+    const email = emailInput.trim()
+    this.sendingReset = true
+    this.setReset({ busy: true })
+    try {
+      const result = await this.resetLock.runExclusive(async (): Promise<PasswordResetRequestResult> => {
+        if (this.hasSuppressionMarker()) {
+          return { status: 'busy', message: RESET_SUPPRESSED_MESSAGE }
+        }
+        let existing: SessionLike = null
+        try {
+          existing = await this.fetchSession()
+        } catch {
+          existing = null
+        }
+        if (existing) {
+          return { status: 'busy', message: RESET_BUSY_MESSAGE }
+        }
+        let response: { data: unknown; error: unknown }
+        try {
+          response = await this.client.auth.resetPasswordForEmail!(email, {
+            redirectTo: this.resetRedirectTo,
+          })
+        } catch (error) {
+          response = { data: null, error }
+        }
+        if (response.error) {
+          const status = errorStatus(response.error)
+          const code =
+            typeof response.error === 'object' && response.error !== null && 'code' in response.error
+              ? String((response.error as { code?: unknown }).code ?? '')
+              : ''
+          if (status === 429 || code.includes('rate_limit')) {
+            return { status: 'rateLimited', message: RESET_RATE_LIMIT_MESSAGE }
+          }
+          // 成否・登録有無を区別できない汎用文言。フラグは作成しない。
+          return { status: 'error', message: RESET_SENT_MESSAGE }
+        }
+        this.resetStorage.writeRequest(this.now())
+        return { status: 'sent', message: RESET_SENT_MESSAGE }
+      })
+      if (result.status !== 'acquired') {
+        return result.status === 'unavailable'
+          ? { status: 'unavailable', message: RESET_LOCK_UNAVAILABLE_MESSAGE }
+          : { status: 'busy', message: RESET_BUSY_MESSAGE }
+      }
+      return result.value
+    } finally {
+      this.sendingReset = false
+      this.setReset({ busy: false })
+    }
+  }
+
+  /**
+   * code交換の開始（第5.5・6節）。戻り値は 'handled'（再設定側で
+   * 確定済み。bootstrapしない）か 'continue'（通常起動へ接続）。
+   * ロックは再設定モード中も保持し、完了・キャンセル・後始末まで解放しない。
+   */
+  private beginCodeExchange(code: string): Promise<'handled' | 'continue'> {
+    if (this.exchangeInFlight) {
+      return this.exchangeInFlight.then(() => 'handled' as const)
+    }
+    let determined!: (outcome: 'handled' | 'continue') => void
+    const determinedPromise = new Promise<'handled' | 'continue'>((resolve) => {
+      determined = resolve
+    })
+    let codeValue: string | null = code
+    const flow = (async () => {
+      if (!this.resetLock.isAvailable() || !this.client.auth.exchangeCodeForSession) {
+        codeValue = null
+        this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
+        this.setReset({ mode: 'notice', message: RESET_LOCK_UNAVAILABLE_MESSAGE, busy: false, canRetrySignOut: false })
+        determined('handled')
+        return
+      }
+      const result = await this.resetLock.runExclusive(async () => {
+        const candidate = codeValue
+        codeValue = null
+        if (candidate === null) {
+          determined('handled')
+          return
+        }
+        await this.exchangeUnderLock(candidate, determined)
+      })
+      if (result.status !== 'acquired') {
+        // フラグは消費していない。code候補は破棄する。
+        codeValue = null
+        this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
+        if (this.hasSuppressionMarker()) {
+          this.setReset({ mode: 'suppressed', message: RESET_SUPPRESSED_MESSAGE, busy: false, canRetrySignOut: false })
+        } else {
+          this.setReset({ mode: 'notice', message: RESET_BUSY_MESSAGE, busy: false, canRetrySignOut: false })
+        }
+        determined('handled')
+      }
+    })().finally(() => {
+      if (this.exchangeInFlight === flow) this.exchangeInFlight = null
+    })
+    this.exchangeInFlight = flow
+    return determinedPromise
+  }
+
+  /** ロック保持中の再確認・消費・claim作成・交換・判定（第5.5節手順）。 */
+  private async exchangeUnderLock(
+    code: string,
+    determined: (outcome: 'handled' | 'continue') => void,
+  ): Promise<void> {
+    // 手順2: 抑止マーカーがある場合は交換を開始しない。フラグは消さない。
+    if (this.hasSuppressionMarker()) {
+      this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
+      this.setReset({ mode: 'suppressed', message: RESET_SUPPRESSED_MESSAGE, busy: false, canRetrySignOut: false })
+      determined('handled')
+      return
+    }
+    // 手順3: 既存セッションがある場合は通常起動を継続し、フラグを消去する。
+    let existing: SessionLike = null
+    try {
+      existing = await this.fetchSession()
+    } catch {
+      existing = null
+    }
+    if (existing) {
+      this.resetStorage.clearRequest()
+      determined('continue')
+      return
+    }
+    // 手順4: 要求フラグの有効性確認。満たさなければ交換しない。
+    const request = this.resetStorage.readRequest()
+    if (!isPasswordResetRequestValid(request, this.now())) {
+      if (request !== null) this.resetStorage.clearRequest()
+      this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
+      this.setReset({ mode: 'notice', message: RESET_GENERIC_FAILURE_MESSAGE, busy: false, canRetrySignOut: false })
+      determined('handled')
+      return
+    }
+    // 手順5: マーカー作成→フラグ消費→claim作成（ロック保持中）。
+    const requestedAt = (request as { requestedAt: number }).requestedAt
+    this.resetStorage.writeMarker(this.now())
+    this.resetStorage.clearRequest()
+    let finish!: () => void
+    const finished = new Promise<void>((resolve) => {
+      finish = resolve
+    })
+    const claim: PasswordResetClaim = {
+      claimId: this.randomId(),
+      generation: ++this.claimGeneration,
+      requestedAt,
+      claimedAt: this.now(),
+      state: 'exchanging',
+      observedUid: null,
+      sessionRef: null,
+      identityBroken: false,
+      passwordUpdated: false,
+      finishIntent: 'completed',
+      finish,
+    }
+    this.claim = claim
+    this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
+    this.setReset({ mode: 'exchanging', message: null, busy: true, canRetrySignOut: false })
+
+    // 手順6: 交換は1回だけ。判定はclaim照合で行う（第5.3節）。
+    let exchangeSession: SessionLike = null
+    let exchangeError: unknown = null
+    try {
+      const response = await this.client.auth.exchangeCodeForSession!(code)
+      exchangeSession = response.data.session
+      exchangeError = response.error
+    } catch (error) {
+      exchangeError = error
+    }
+    await this.drainEvents()
+    if (this.claim !== claim) {
+      // 世代不一致の旧結果は遷移・操作に使わない。
+      determined('handled')
+      return
+    }
+
+    if (exchangeError || !exchangeSession) {
+      await this.handleExchangeFailure(claim)
+      determined('handled')
+      return
+    }
+    this.observeClaimSession(claim, exchangeSession)
+    if (this.claimIdentity(claim) !== 'matched') {
+      // 不一致・確認不能: updateUserも自動サインアウトもしない。
+      this.finishClaimToSuppressed(claim)
+      determined('handled')
+      return
+    }
+    claim.state = 'recovery'
+    this.setReset({ mode: 'recovery', message: null, busy: false, canRetrySignOut: false })
+    determined('handled')
+    // 再設定モード中もロックを保持する。完了・キャンセル・後始末で解放。
+    await finished
+  }
+
+  /** 交換失敗時の後始末（第5.5節の同一性確認規則）。 */
+  private async handleExchangeFailure(claim: PasswordResetClaim): Promise<void> {
+    claim.state = 'failed'
+    const identity = this.claimIdentity(claim)
+    if (identity === 'matched') {
+      // 先行イベントで成立したclaim対象セッションだけを破棄する。
+      const signedOut = await this.signOutLocal()
+      let remaining: SessionLike = null
+      try {
+        remaining = await this.fetchSession()
+      } catch {
+        remaining = null
+      }
+      if (signedOut && !remaining) {
+        this.resetStorage.clearMarker()
+        this.setReset({ mode: 'notice', message: RESET_GENERIC_FAILURE_MESSAGE, busy: false, canRetrySignOut: false })
+      } else {
+        this.setReset({ mode: 'suppressed', message: RESET_SUPPRESSED_MESSAGE, busy: false, canRetrySignOut: false })
+      }
+      this.finishClaim(claim)
+      return
+    }
+    if (identity === 'mismatched') {
+      this.finishClaimToSuppressed(claim)
+      return
+    }
+    // 未観測: セッション自体がなければマーカーを消して再送案内。
+    // 残っている場合は別タブの成功セッションの可能性があるため
+    // 自動サインアウトせず抑止表示へ。
+    let remaining: SessionLike = null
+    let fetchFailed = false
+    try {
+      remaining = await this.fetchSession()
+    } catch {
+      fetchFailed = true
+    }
+    if (!fetchFailed && !remaining) {
+      this.resetStorage.clearMarker()
+      this.setReset({ mode: 'notice', message: RESET_GENERIC_FAILURE_MESSAGE, busy: false, canRetrySignOut: false })
+      this.finishClaim(claim)
+      return
+    }
+    this.finishClaimToSuppressed(claim)
+  }
+
+  /**
+   * 新パスワード確定（第7.2節）。同一性「一致確認済み」の場合だけ
+   * updateUserを呼ぶ。成功後は現在の端末のみサインアウトして
+   * ログイン画面へ戻す。
+   */
+  async updatePassword(password: string, confirmation: string): Promise<PasswordUpdateResult> {
+    if (password.length < 8 || password !== confirmation) {
+      return { status: 'inputError', message: RESET_INPUT_MESSAGE }
+    }
+    const claim = this.claim
+    if (!claim || claim.state !== 'recovery') {
+      return { status: 'busy', message: RESET_BUSY_MESSAGE }
+    }
+    if (!this.client.auth.updateUser) {
+      return { status: 'error', message: RESET_UPDATE_FAILURE_MESSAGE }
+    }
+    await this.drainEvents()
+    if (this.claim !== claim) {
+      return { status: 'suppressed', message: RESET_SUPPRESSED_MESSAGE }
+    }
+    if (this.claimIdentity(claim) !== 'matched') {
+      this.finishClaimToSuppressed(claim)
+      return { status: 'suppressed', message: RESET_SUPPRESSED_MESSAGE }
+    }
+    claim.state = 'completing'
+    claim.finishIntent = 'completed'
+    this.setReset({ mode: 'completing', message: null, busy: true, canRetrySignOut: false })
+    let response: { data: unknown; error: unknown }
+    try {
+      response = await this.client.auth.updateUser({ password })
+    } catch (error) {
+      response = { data: null, error }
+    }
+    if (response.error) {
+      const status = errorStatus(response.error)
+      if (status === 401 || status === 403) {
+        // セッション失効: 同一性確認済みのため後始末して再送案内へ。
+        const signedOut = await this.signOutLocal()
+        let remaining: SessionLike = null
+        try {
+          remaining = await this.fetchSession()
+        } catch {
+          remaining = null
+        }
+        if (signedOut && !remaining) {
+          this.resetStorage.clearMarker()
+          this.setReset({ mode: 'notice', message: RESET_GENERIC_FAILURE_MESSAGE, busy: false, canRetrySignOut: false })
+          this.finishClaim(claim)
+          return { status: 'error', message: RESET_GENERIC_FAILURE_MESSAGE }
+        }
+        this.finishClaimToSuppressed(claim)
+        return { status: 'suppressed', message: RESET_SUPPRESSED_MESSAGE }
+      }
+      claim.state = 'recovery'
+      this.setReset({ mode: 'recovery', message: RESET_UPDATE_FAILURE_MESSAGE, busy: false, canRetrySignOut: false })
+      return { status: 'error', message: RESET_UPDATE_FAILURE_MESSAGE }
+    }
+    claim.passwordUpdated = true
+    return this.completeClaimSignOut(claim)
+  }
+
+  /** 再設定キャンセル（同一性確認済みの場合だけサインアウト）。 */
+  async cancelPasswordReset(): Promise<PasswordUpdateResult> {
+    const claim = this.claim
+    if (!claim || claim.state !== 'recovery') {
+      return { status: 'busy', message: RESET_BUSY_MESSAGE }
+    }
+    await this.drainEvents()
+    if (this.claim !== claim) {
+      return { status: 'suppressed', message: RESET_SUPPRESSED_MESSAGE }
+    }
+    if (this.claimIdentity(claim) !== 'matched') {
+      this.finishClaimToSuppressed(claim)
+      return { status: 'suppressed', message: RESET_SUPPRESSED_MESSAGE }
+    }
+    claim.state = 'completing'
+    claim.finishIntent = 'cancelled'
+    this.setReset({ mode: 'completing', message: null, busy: true, canRetrySignOut: false })
+    return this.completeClaimSignOut(claim)
+  }
+
+  /** 更新成功後のサインアウト再試行（更新は繰り返さない）。 */
+  async retryPasswordResetSignOut(): Promise<PasswordUpdateResult> {
+    const claim = this.claim
+    if (!claim || claim.state !== 'completing' || !this.snapshot.passwordReset.canRetrySignOut) {
+      return { status: 'busy', message: RESET_BUSY_MESSAGE }
+    }
+    this.setReset({ busy: true, canRetrySignOut: false })
+    return this.completeClaimSignOut(claim)
+  }
+
+  /**
+   * claim完了時のサインアウト後始末。再試行直前にも同一性を再確認し、
+   * 一致確認済みの場合だけ実行する。セッション不在確認後に
+   * マーカーを消去してロック解放へ進む。
+   */
+  private async completeClaimSignOut(claim: PasswordResetClaim): Promise<PasswordUpdateResult> {
+    await this.drainEvents()
+    if (this.claim !== claim) {
+      return { status: 'suppressed', message: RESET_SUPPRESSED_MESSAGE }
+    }
+    if (this.claimIdentity(claim) !== 'matched') {
+      this.finishClaimToSuppressed(claim)
+      return { status: 'suppressed', message: RESET_SUPPRESSED_MESSAGE }
+    }
+    const signedOut = await this.signOutLocal()
+    let remaining: SessionLike = null
+    let fetchFailed = false
+    try {
+      remaining = await this.fetchSession()
+    } catch {
+      fetchFailed = true
+    }
+    if (!fetchFailed && !remaining) {
+      this.resetStorage.clearMarker()
+      claim.state = 'done'
+      const completed = claim.finishIntent === 'completed'
+      this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
+      this.setReset({
+        mode: 'none',
+        message: completed ? RESET_COMPLETED_MESSAGE : null,
+        busy: false,
+        canRetrySignOut: false,
+      })
+      this.finishClaim(claim)
+      return completed
+        ? { status: 'completed', message: RESET_COMPLETED_MESSAGE }
+        : { status: 'cancelled' }
+    }
+    if (remaining && remaining.user.id && remaining.user.id !== claim.observedUid) {
+      this.finishClaimToSuppressed(claim)
+      return { status: 'suppressed', message: RESET_SUPPRESSED_MESSAGE }
+    }
+    // サインアウト失敗等: claimとマーカーを保持し再試行を案内する。
+    void signedOut
+    this.setReset({
+      mode: 'completing',
+      message: RESET_GENERIC_FAILURE_MESSAGE,
+      busy: false,
+      canRetrySignOut: true,
+    })
+    return { status: 'signOutRetry', message: RESET_GENERIC_FAILURE_MESSAGE }
+  }
+
+  /**
+   * 抑止表示からの明示的な中断（第5.5節）。ユーザーの明示操作のため
+   * 同一性確認は行わないが、ロック取得に成功した場合だけ実行する
+   * （手続き中タブを横から壊さない）。ロック非対応環境では明示操作を
+   * 根拠にロックなしで実行してよい。
+   */
+  async interruptPasswordReset(): Promise<PasswordUpdateResult> {
+    if (this.claim) return { status: 'busy', message: RESET_BUSY_MESSAGE }
+    const doInterrupt = async (): Promise<PasswordUpdateResult> => {
+      await this.signOutLocal()
+      let remaining: SessionLike = null
+      let fetchFailed = false
+      try {
+        remaining = await this.fetchSession()
+      } catch {
+        fetchFailed = true
+      }
+      if (fetchFailed || remaining) {
+        this.setReset({ mode: 'suppressed', message: RESET_SUPPRESSED_MESSAGE, busy: false, canRetrySignOut: false })
+        return { status: 'suppressed', message: RESET_SUPPRESSED_MESSAGE }
+      }
+      this.resetStorage.clearMarker()
+      this.resetStorage.clearRequest()
+      this.initGeneration++
+      this.inFlight = null
+      this.snapshot.userData?.syncController.stop()
+      this.snapshot.userData?.writeCommands.stop()
+      await this.sessionManager.logout()
+      this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
+      this.setReset({ mode: 'none', message: null, busy: false, canRetrySignOut: false })
+      return { status: 'cancelled' }
+    }
+    this.setReset({ busy: true })
+    try {
+      if (!this.resetLock.isAvailable()) {
+        return await doInterrupt()
+      }
+      const result = await this.resetLock.runExclusive(doInterrupt)
+      if (result.status !== 'acquired') {
+        this.setReset({ mode: 'suppressed', message: RESET_SUPPRESSED_MESSAGE, busy: false, canRetrySignOut: false })
+        return { status: 'busy', message: RESET_BUSY_MESSAGE }
+      }
+      return result.value
+    } finally {
+      if (this.snapshot.passwordReset.mode === 'suppressed') {
+        this.setReset({ busy: false })
+      }
+    }
+  }
+
+  /** 通知表示（交換失敗・ロック非対応等）からログイン画面へ戻る。 */
+  dismissPasswordResetNotice(): void {
+    if (this.snapshot.passwordReset.mode !== 'notice') return
+    this.setReset({ mode: 'none', message: null, busy: false, canRetrySignOut: false })
+  }
+
   /** ログイン（LoginPage→AuthProvider→ここ。認証APIの集約を維持）。 */
   async signIn(email: string, password: string): Promise<SignInResult> {
-    if (this.snapshot.phase === 'authenticating') {
+    if (this.snapshot.phase === 'authenticating' || this.claim || this.sendingReset) {
+      return { status: 'error', error: classifiedAuthError('UnknownError') }
+    }
+    if (this.hasSuppressionMarker()) {
+      this.setReset({ mode: 'suppressed', message: RESET_SUPPRESSED_MESSAGE, busy: false, canRetrySignOut: false })
       return { status: 'error', error: classifiedAuthError('UnknownError') }
     }
     if (!this.isOnline()) {
@@ -846,8 +1707,41 @@ export class AuthOrchestrator {
       this.setSnapshot({ phase: 'signedOut', error })
       return { status: 'error', error }
     }
+    if (!isValidEmailInput(email) || password === '') {
+      const error = classifiedAuthError('AuthInputError')
+      this.setSnapshot({ phase: 'signedOut', uid: null, userData: null, error })
+      return { status: 'error', error }
+    }
     this.setSnapshot({ phase: 'authenticating', error: null })
-    const result = await performSignIn(this.client, email, password)
+    this.setReset({ message: null })
+    // 認証変更ロックへ参加する（第5.4・5.5節）。取得できない場合は
+    // ログインを開始しない。ロック非対応環境ではマーカーがない場合に
+    // 限り従来どおり実行する。
+    const doSignIn = async (): Promise<SignInResult> => {
+      if (this.hasSuppressionMarker()) {
+        this.setReset({ mode: 'suppressed', message: RESET_SUPPRESSED_MESSAGE, busy: false, canRetrySignOut: false })
+        return { status: 'error', error: classifiedAuthError('UnknownError') }
+      }
+      const result = await performSignIn(this.client, email, password)
+      if (result.status === 'success') {
+        // ログイン成功で要求フラグを消去する（第6.1節）。
+        this.resetStorage.clearRequest()
+      }
+      return result
+    }
+    let result: SignInResult
+    if (this.resetLock.isAvailable()) {
+      const locked = await this.resetLock.runExclusive(doSignIn)
+      if (locked.status !== 'acquired') {
+        const error = classifiedAuthError('UnknownError')
+        this.setSnapshot({ phase: 'signedOut', uid: null, userData: null, error })
+        this.setReset({ message: RESET_BUSY_MESSAGE })
+        return { status: 'error', error }
+      }
+      result = locked.value
+    } else {
+      result = await doSignIn()
+    }
     if (result.status === 'error') {
       this.setSnapshot({ phase: 'signedOut', uid: null, userData: null, error: result.error })
       return result
@@ -882,6 +1776,7 @@ export class AuthOrchestrator {
    */
   async handleOnline(): Promise<void> {
     if (!this.snapshot.online) this.setSnapshot({ online: true })
+    if (this.claim || this.hasSuppressionMarker()) return
     const { uid, userData, phase } = this.snapshot
     if (!uid) {
       // getSession自体の失敗でuid未確定の場合も、復帰で再実行する。
@@ -921,7 +1816,21 @@ export class AuthOrchestrator {
    * Dexie・下書き・カーソルは削除しない。
    */
   async signOut(): Promise<void> {
-    if (this.signingOut || this.snapshot.phase === 'signedOut') return
+    if (this.signingOut || this.claim || this.sendingReset) return
+    if (this.snapshot.phase === 'signedOut' && !this.snapshot.uid) return
+    // 認証変更ロックへ参加する。再設定手続き中の別タブがある場合は
+    // タイムアウトして実行されない（第5.5節）。ロック非対応環境では
+    // マーカーがない場合に限り従来どおり実行する。
+    if (this.resetLock.isAvailable()) {
+      const locked = await this.resetLock.runExclusive(() => this.doSignOut())
+      if (locked.status !== 'acquired') return
+      return
+    }
+    if (this.hasSuppressionMarker()) return
+    await this.doSignOut()
+  }
+
+  private async doSignOut(): Promise<void> {
     this.signingOut = true
     this.initGeneration++
     this.inFlight = null
@@ -938,11 +1847,9 @@ export class AuthOrchestrator {
       }
       await this.sessionManager.logout()
       this.setSnapshot({ uid: null, email: null, userData: null })
-      try {
-        await this.client.auth.signOut({ scope: 'local' })
-      } catch {
-        // signOut失敗でもローカル画面はログイン状態へ戻さない（第3.8節）。
-      }
+      await this.signOutLocal()
+      // ログアウトで要求フラグを消去する（第6.1節）。
+      this.resetStorage.clearRequest()
       this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
     } finally {
       this.signingOut = false

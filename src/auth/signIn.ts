@@ -27,6 +27,12 @@ export type SignInResult =
 // Supabase 側の結果に従うため、厳密な検証はしない。
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/
 
+/** 空・明らかに不正なメール形式か（前後空白のみ除去して判定）。 */
+export function isValidEmailInput(emailInput: string): boolean {
+  const email = emailInput.trim()
+  return email !== '' && EMAIL_PATTERN.test(email)
+}
+
 /**
  * ログイン操作の本体（モックテスト可能）。
  * - メールアドレスは前後空白のみ除去する。
@@ -40,7 +46,7 @@ export async function performSignIn(
   password: string,
 ): Promise<SignInResult> {
   const email = emailInput.trim()
-  if (email === '' || password === '' || !EMAIL_PATTERN.test(email)) {
+  if (!isValidEmailInput(emailInput) || password === '') {
     return { status: 'error', error: classifiedAuthError('AuthInputError') }
   }
   let response: Awaited<ReturnType<SignInClient['auth']['signInWithPassword']>>
