@@ -7,7 +7,9 @@
 // - ロック非対応・取得失敗時のフォールバック（localStorage ミューテックス等）
 //   は実装しない。呼び出し側は安全側に中止する。
 // - 同一タブ内の再入は Web Locks では不可のため、保持中の再取得要求は
-//   実行せず 'busy' として返す（Orchestrator 側の排他管理が正）。
+//   取得待ちタイムアウトで実行されずに終わる（Orchestrator 側の
+//   排他管理が正であり、通常経路では再入しない）。解放直後の
+//   同一タブ操作は Web Locks のキューで直列化される。
 
 /** 認証変更ロック名（Supabase 内部ロックとは別名）。 */
 export const AUTH_MUTATION_LOCK_NAME = 'recipe-lab-auth-mutation-v1'
@@ -63,8 +65,6 @@ export function createWebAuthMutationLock(
   timeoutMs: number = AUTH_MUTATION_LOCK_TIMEOUT_MS,
 ): AuthMutationLock {
   const manager = lockManager === undefined ? defaultLockManager() : lockManager
-  let holding = false
-  let acquiring = false
 
   return {
     isAvailable() {
@@ -72,8 +72,6 @@ export function createWebAuthMutationLock(
     },
     async runExclusive<T>(fn: () => Promise<T>): Promise<AuthMutationLockResult<T>> {
       if (manager === null) return { status: 'unavailable' }
-      if (holding || acquiring) return { status: 'busy' }
-      acquiring = true
       const controller = new AbortController()
       let granted = false
       let timedOut = false
@@ -92,8 +90,6 @@ export function createWebAuthMutationLock(
           { mode: 'exclusive', signal: controller.signal },
           async () => {
             granted = true
-            acquiring = false
-            holding = true
             clearTimeout(timer)
             try {
               value = await fn()
@@ -101,7 +97,7 @@ export function createWebAuthMutationLock(
               fnThrew = true
               fnError = error
             } finally {
-              holding = false
+              // 解放は manager.request の完了で行われる
             }
           },
         )
@@ -117,8 +113,6 @@ export function createWebAuthMutationLock(
         throw error
       } finally {
         clearTimeout(timer)
-        acquiring = false
-        holding = false
       }
     },
   }

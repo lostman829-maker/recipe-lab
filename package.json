@@ -9,7 +9,7 @@
     "test:e3": "node scripts/e3-checks.mjs && node scripts/e3-dexie-checks.mjs",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test:e4": "node scripts/e4-auth-checks.mjs && node scripts/e4-login-checks.mjs && node scripts/e4-orchestrator-checks.mjs && node scripts/e4-home-checks.mjs && node scripts/e4-settings-checks.mjs && node scripts/e4-write-checks.mjs && node scripts/e4-live-checks.mjs",
+    "test:e4": "node scripts/e4-auth-checks.mjs && node scripts/e4-login-checks.mjs && node scripts/e4-orchestrator-checks.mjs && node scripts/e4-home-checks.mjs && node scripts/e4-settings-checks.mjs && node scripts/e4-write-checks.mjs && node scripts/e4-live-checks.mjs && node scripts/e4-password-reset-checks.mjs",
     "test:e4:security": "node scripts/e4-security-checks.mjs"
   },
   "dependencies": {
