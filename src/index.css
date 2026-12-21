@@ -717,6 +717,33 @@ textarea {
   border-top-color: var(--accent);
 }
 
+.login-link {
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: 14px;
+  padding: 4px;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.login-link:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+.login-link:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.auth-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+  line-height: 1.6;
+}
+
 .login-button-secondary {
   background: var(--surface);
   color: var(--text);

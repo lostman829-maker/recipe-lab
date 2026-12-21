@@ -3,6 +3,7 @@ import { CONFIG_ERROR_MESSAGE } from './auth/authState'
 import { AuthProvider } from './auth/AuthProvider'
 import { useAuth } from './auth/authContext'
 import { LoginPage } from './auth/LoginPage'
+import { PasswordResetPage } from './auth/PasswordResetPage'
 import { useState } from 'react'
 import { UserDataProvider } from './data/UserDataProvider'
 import { Home } from './pages/Home'
@@ -129,7 +130,11 @@ function AuthenticatedShell() {
 }
 
 function AuthGate() {
-  const { phase, uid, userData } = useAuth()
+  const { phase, uid, userData, passwordReset } = useAuth()
+  // E4-8: 再設定モード・抑止表示・通知表示中は業務画面を表示しない。
+  if (passwordReset.mode !== 'none') {
+    return <PasswordResetPage />
+  }
   switch (phase) {
     case 'booting':
     case 'restoringSession':
@@ -185,7 +190,7 @@ function AuthGate() {
   }
 }
 
-export default function App() {
+export default function App({ passwordResetCode }: { passwordResetCode?: string | null }) {
   const supabase = getSupabaseClient()
   if (supabase.status === 'configError') {
     return (
@@ -198,7 +203,7 @@ export default function App() {
     )
   }
   return (
-    <AuthProvider client={supabase.client}>
+    <AuthProvider client={supabase.client} passwordResetCode={passwordResetCode ?? null}>
       <AuthGate />
     </AuthProvider>
   )

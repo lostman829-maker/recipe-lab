@@ -22,15 +22,19 @@ import { AuthContext, type AuthContextValue } from './authContext'
 
 export function AuthProvider({
   client,
+  passwordResetCode,
   children,
 }: {
   client: SupabaseClient
+  /** 起動前処理で取り込んだQuery code候補（メモリ内のみ。E4-8）。 */
+  passwordResetCode?: string | null
   children: ReactNode
 }) {
   const [orchestrator] = useState(
     () =>
       new AuthOrchestrator({
         client: client as unknown as OrchestratorClient,
+        passwordResetCode: passwordResetCode ?? null,
       }),
   )
   const snapshot = useSyncExternalStore(
@@ -56,15 +60,20 @@ export function AuthProvider({
     const onFocus = () => {
       void orchestrator.handleSyncTrigger('focus')
     }
+    const onStorage = (event: StorageEvent) => {
+      orchestrator.handleStorageEvent(event.key)
+    }
     window.addEventListener('online', onOnline)
     window.addEventListener('offline', onOffline)
     document.addEventListener('visibilitychange', onVisibilityChange)
     window.addEventListener('focus', onFocus)
+    window.addEventListener('storage', onStorage)
     return () => {
       window.removeEventListener('online', onOnline)
       window.removeEventListener('offline', onOffline)
       document.removeEventListener('visibilitychange', onVisibilityChange)
       window.removeEventListener('focus', onFocus)
+      window.removeEventListener('storage', onStorage)
       orchestrator.stop()
     }
   }, [orchestrator])
@@ -80,6 +89,31 @@ export function AuthProvider({
   )
   const retrySync = useCallback(() => orchestrator.retrySync(), [orchestrator])
   const manualSync = useCallback(() => orchestrator.manualSync(), [orchestrator])
+  const requestPasswordReset = useCallback(
+    (email: string) => orchestrator.requestPasswordReset(email),
+    [orchestrator],
+  )
+  const updatePassword = useCallback(
+    (password: string, confirmation: string) =>
+      orchestrator.updatePassword(password, confirmation),
+    [orchestrator],
+  )
+  const cancelPasswordReset = useCallback(
+    () => orchestrator.cancelPasswordReset(),
+    [orchestrator],
+  )
+  const retryPasswordResetSignOut = useCallback(
+    () => orchestrator.retryPasswordResetSignOut(),
+    [orchestrator],
+  )
+  const interruptPasswordReset = useCallback(
+    () => orchestrator.interruptPasswordReset(),
+    [orchestrator],
+  )
+  const dismissPasswordResetNotice = useCallback(
+    () => orchestrator.dismissPasswordResetNotice(),
+    [orchestrator],
+  )
 
   const value = useMemo<AuthContextValue>(
     () => ({
@@ -94,8 +128,28 @@ export function AuthProvider({
       retrySync,
       manualSync,
       online: snapshot.online,
+      passwordReset: snapshot.passwordReset,
+      requestPasswordReset,
+      updatePassword,
+      cancelPasswordReset,
+      retryPasswordResetSignOut,
+      interruptPasswordReset,
+      dismissPasswordResetNotice,
     }),
-    [snapshot, signIn, signOut, retryBootstrap, retrySync, manualSync],
+    [
+      snapshot,
+      signIn,
+      signOut,
+      retryBootstrap,
+      retrySync,
+      manualSync,
+      requestPasswordReset,
+      updatePassword,
+      cancelPasswordReset,
+      retryPasswordResetSignOut,
+      interruptPasswordReset,
+      dismissPasswordResetNotice,
+    ],
   )
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

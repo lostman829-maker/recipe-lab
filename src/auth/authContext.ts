@@ -2,7 +2,12 @@
 // 状態は詳細設計第4.3節の初期化状態機械（AuthPhase）へ接続済み。
 import { createContext, useContext } from 'react'
 import type { AuthPhase, ClassifiedAuthError } from './authState'
-import type { UserData } from './authOrchestrator'
+import type {
+  PasswordResetRequestResult,
+  PasswordResetSnapshot,
+  PasswordUpdateResult,
+  UserData,
+} from './authOrchestrator'
 import type { SignInResult } from './signIn'
 
 export interface AuthContextValue {
@@ -20,6 +25,14 @@ export interface AuthContextValue {
   manualSync: () => Promise<void>
   /** ブラウザのオンライン状態（E4-5。オフライン表示・操作無効化用）。 */
   online: boolean
+  /** パスワード再設定の独立モード状態（E4-8）。 */
+  passwordReset: PasswordResetSnapshot
+  requestPasswordReset: (email: string) => Promise<PasswordResetRequestResult>
+  updatePassword: (password: string, confirmation: string) => Promise<PasswordUpdateResult>
+  cancelPasswordReset: () => Promise<PasswordUpdateResult>
+  retryPasswordResetSignOut: () => Promise<PasswordUpdateResult>
+  interruptPasswordReset: () => Promise<PasswordUpdateResult>
+  dismissPasswordResetNotice: () => void
 }
 
 export const AuthContext = createContext<AuthContextValue | null>(null)

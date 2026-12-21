@@ -14,6 +14,12 @@ import {
   RATE_LIMIT_ERROR_MESSAGE,
 } from '../src/auth/authState'
 
+function loginPageSourceForExchange(allSource: string): boolean {
+  // LoginPage部分にexchange呼び出しが含まれないことの簡易確認は
+  // 下のloginPage読み取りでも行う。ここでは全体に1か所だけあることを見る。
+  return (allSource.match(/exchangeCodeForSession\s*!?\s*\(/g) ?? []).length !== 1
+}
+
 let passed = 0
 let failed = 0
 function check(name: string, cond: boolean) {
@@ -254,14 +260,23 @@ async function main() {
   const allSource = files.map((f) => readFileSync(f, 'utf8')).join('\n')
   check('AUTH-20 signUp呼び出しなし', !/\.signUp\s*\(/.test(allSource))
   check('AUTH-20 signInWithOtp呼び出しなし', !/signInWithOtp\s*\(/.test(allSource))
-  check('AUTH-20 verifyOtp呼び出しなし', !/verifyOtp\s*\(/.test(allSource))
-  check('AUTH-20 exchangeCodeForSession呼び出しなし', !/exchangeCodeForSession\s*\(/.test(allSource))
+  check('AUTH-20 verifyOtp呼び出しなし', !/verifyOtp\s*!?\s*\(/.test(allSource))
+  // E4-8設計v0.4: exchangeCodeForSessionは許可（Orchestrator内のみ）。
+  check('E4-8 exchangeCodeForSessionはOrchestratorに集約',
+    /exchangeCodeForSession\s*!?\s*\(/.test(allSource) &&
+      !loginPageSourceForExchange(allSource))
+  check('E4-8 signOut直接呼び出しは共通関数内のみ・scope:local明示',
+    (allSource.match(/\.auth\.signOut\s*\(/g) ?? []).length === 1 &&
+      allSource.includes("signOut({ scope: 'local' })") &&
+      !/scope:\s*'(global|others)'/.test(allSource))
   check('AUTH-20 signInWithPasswordはAuthProviderに集約', (allSource.match(/signInWithPassword/g) ?? []).length >= 1)
 
   const loginPage = readFileSync(path.join(srcDir, 'auth', 'LoginPage.tsx'), 'utf8')
   check('AUTH-20 LoginPageはsupabase.authを直接呼ばない', !loginPage.includes('supabase.auth') && !loginPage.includes('.auth.'))
   check('UI-E4-37 メール・パスワード欄とログインボタン', loginPage.includes('type="email"') && loginPage.includes('type="password"') && loginPage.includes('autoComplete="email"') && loginPage.includes('autoComplete="current-password"'))
-  check('UI-E4-37 新規登録・再設定導線なし', !loginPage.includes('新規登録') && !loginPage.includes('パスワードを忘れた') && !loginPage.includes('再設定'))
+  check('UI-E4-37 新規登録導線なし・再設定導線あり（E4-8）', !loginPage.includes('新規登録') && loginPage.includes('パスワードを忘れた場合'))
+  check('E4-8 LoginPageはexchange/update/resetを直接呼ばない',
+    !/exchangeCodeForSession|updateUser|resetPasswordForEmail/.test(loginPage))
   check('AUTH-19 認証処理後にパスワード状態クリア', loginPage.includes("setPassword('')"))
   check('エラー領域はaria-live', loginPage.includes('aria-live'))
 

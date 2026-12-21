@@ -1,6 +1,6 @@
 // レシピ研究所 E4-2: ログイン画面（メール＋パスワード）
 // 正は承認済み詳細設計 v1.5.1 第3.5節・第3.6節、実装準備計画 v1.7 E4-2。
-// - 登録・復旧・外部連携の導線は作らない。
+// - 登録・外部連携の導線は作らない。再設定導線はE4-8（設計v0.4）で追加。
 // - 認証APIを直接呼ばず、AuthProvider の signIn へ入力値を渡す。
 // - パスワードは保存・記録せず、認証処理終了後に入力状態をクリアする。
 // - エラーは分類済み固定文言のみ表示する（生応答・エラーコードは出さない）。
@@ -9,9 +9,11 @@
 
 import { useState, type FormEvent } from 'react'
 import { useAuth } from './authContext'
+import { PasswordResetRequestForm } from './PasswordResetPage'
 
 export function LoginPage() {
-  const { phase, error, signIn } = useAuth()
+  const { phase, error, signIn, passwordReset } = useAuth()
+  const [showReset, setShowReset] = useState(false)
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [shakeKey, setShakeKey] = useState(0)
@@ -29,6 +31,14 @@ export function LoginPage() {
       // 成功・失敗のいずれでもパスワード入力状態をクリアする（AUTH-19）
       setPassword('')
     }
+  }
+
+  if (showReset) {
+    return (
+      <main className="login-main">
+        <PasswordResetRequestForm onBack={() => setShowReset(false)} />
+      </main>
+    )
   }
 
   return (
@@ -70,12 +80,20 @@ export function LoginPage() {
         </div>
 
         <div className="login-error" aria-live="polite" role={error ? 'alert' : undefined}>
-          {error ? error.message : ''}
+          {error ? error.message : (passwordReset.message ?? '')}
         </div>
 
         <button type="submit" className="login-button" disabled={submitting}>
           {submitting ? <span className="spinner" aria-hidden="true" /> : null}
           {submitting ? 'ログイン中…' : 'ログイン'}
+        </button>
+        <button
+          type="button"
+          className="login-link"
+          onClick={() => setShowReset(true)}
+          disabled={submitting}
+        >
+          パスワードを忘れた場合
         </button>
       </form>
     </main>

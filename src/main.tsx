@@ -8,10 +8,10 @@ import { removeUrlAuthParams } from './auth/urlAuthParams'
 // React 描画・Supabase クライアント生成・認証処理より前に行う
 // （詳細設計第3.6.4節・第4.4節）。除去完了前に Auth イベント購読・
 // getSession・bootstrap を開始しない（購読・初期化は E4-3）。
-removeUrlAuthParams()
+const { codeCandidate } = removeUrlAuthParams()
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <App passwordResetCode={codeCandidate} />
   </StrictMode>,
 )
