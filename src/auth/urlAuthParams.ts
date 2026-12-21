@@ -14,7 +14,13 @@
 //   除去する。ルーター形式（#/recipes?...）はルート部分を保持する。
 // - Fragment のパラメータ名デコードに失敗した segment は安全側に
 //   倒して除去する。無関係な segment は順序と表現を維持する。
-// - 値の内容は読み取らず、ログ・画面・永続ストレージへ出さない。
+// - 値の内容はログ・画面・永続ストレージへ出さない。
+//
+// E4-8（設計v0.4第6節）: Query の code のみ、候補としてメモリへ移して
+// 返す限定例外を設ける。URL からは従来どおり除去する。候補を実際に
+// 交換するかは AuthOrchestrator がロック取得後に判定する（本モジュール
+// ではフラグの読み取り・消費・交換可否の判定を行わない）。
+// Fragment の code・トークンは従来どおり常時除去・不使用。
 
 const ALWAYS_REMOVE = new Set(['access_token', 'refresh_token', 'code', 'token_hash'])
 
@@ -25,6 +31,11 @@ export interface CleanedUrl {
   hasAuthParams: boolean
   /** URL が変化したか（replaceState が必要か）。 */
   changed: boolean
+  /**
+   * Query の code 候補（メモリ内のみで保持し、ログ・画面・永続
+   * ストレージへ出さないこと）。なければ null。
+   */
+  codeCandidate: string | null
 }
 
 interface SegmentResult {
@@ -102,6 +113,8 @@ export function cleanUrlAuthParams(href: string): CleanedUrl {
   let hasAuthParams = false
 
   // Query: 設計どおり URL.searchParams で処理する
+  // E4-8: Query の code のみ候補としてメモリへ移す（最初の1件）。
+  const codeCandidate = url.searchParams.get('code')
   let newSearch = url.search
   {
     const kept = new URLSearchParams()
@@ -147,7 +160,7 @@ export function cleanUrlAuthParams(href: string): CleanedUrl {
 
   const cleaned = `${url.pathname}${newSearch}${newHash}`
   const original = `${url.pathname}${url.search}${url.hash}`
-  return { url: cleaned, hasAuthParams, changed: cleaned !== original }
+  return { url: cleaned, hasAuthParams, changed: cleaned !== original, codeCandidate }
 }
 
 /**
@@ -156,10 +169,12 @@ export function cleanUrlAuthParams(href: string): CleanedUrl {
  * 起動前（エントリーポイントで React 描画・クライアント生成・
  * 認証処理より前）に呼ぶこと（第3.6.4節・第4.4節）。
  */
-export function removeUrlAuthParams(win: Window = window): { hasAuthParams: boolean } {
+export function removeUrlAuthParams(
+  win: Window = window,
+): { hasAuthParams: boolean; codeCandidate: string | null } {
   const cleaned = cleanUrlAuthParams(win.location.href)
   if (cleaned.changed) {
     win.history.replaceState(win.history.state, '', cleaned.url)
   }
-  return { hasAuthParams: cleaned.hasAuthParams }
+  return { hasAuthParams: cleaned.hasAuthParams, codeCandidate: cleaned.codeCandidate }
 }
