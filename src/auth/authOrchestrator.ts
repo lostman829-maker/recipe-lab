@@ -1264,7 +1264,9 @@ export class AuthOrchestrator {
         try {
           existing = await this.fetchSession()
         } catch {
-          existing = null
+          // セッション不在を確認できていない。確認不能を不在と同一視せず、
+          // 送信もフラグ作成・上書きも行わずに安全中止する。
+          return { status: 'error', message: RESET_GENERIC_FAILURE_MESSAGE }
         }
         if (existing) {
           return { status: 'busy', message: RESET_BUSY_MESSAGE }
@@ -1370,7 +1372,12 @@ export class AuthOrchestrator {
     try {
       existing = await this.fetchSession()
     } catch {
-      existing = null
+      // セッション不在を確認できていない。確認不能を不在と同一視せず、
+      // 交換もフラグ消費・消去もマーカー作成も行わずに安全中止する。
+      this.setSnapshot({ phase: 'signedOut', uid: null, email: null, userData: null, error: null })
+      this.setReset({ mode: 'notice', message: RESET_GENERIC_FAILURE_MESSAGE, busy: false, canRetrySignOut: false })
+      determined('handled')
+      return
     }
     if (existing) {
       this.resetStorage.clearRequest()

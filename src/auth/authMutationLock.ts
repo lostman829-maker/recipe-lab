@@ -6,10 +6,12 @@
 //   打ち切らない。steal は使わない。
 // - ロック非対応・取得失敗時のフォールバック（localStorage ミューテックス等）
 //   は実装しない。呼び出し側は安全側に中止する。
-// - 同一タブ内の再入は Web Locks では不可のため、保持中の再取得要求は
-//   取得待ちタイムアウトで実行されずに終わる（Orchestrator 側の
-//   排他管理が正であり、通常経路では再入しない）。解放直後の
-//   同一タブ操作は Web Locks のキューで直列化される。
+// - 同一タブ内では保持中のロックを再取得しない（第5.5節）。この
+//   インスタンスで取得待ち・保持中の間に来た同一タブの再入・重複要求は、
+//   Web Locks のキューへ並べず busy として即時に拒否する。先行処理が
+//   取得タイムアウトより短く終わっても、後続が遅れて実行されることは
+//   ない。別タブ（別インスタンス）の要求は従来どおりキュー＋取得
+//   タイムアウトで直列化される。
 
 /** 認証変更ロック名（Supabase 内部ロックとは別名）。 */
 export const AUTH_MUTATION_LOCK_NAME = 'recipe-lab-auth-mutation-v1'
@@ -65,6 +67,9 @@ export function createWebAuthMutationLock(
   timeoutMs: number = AUTH_MUTATION_LOCK_TIMEOUT_MS,
 ): AuthMutationLock {
   const manager = lockManager === undefined ? defaultLockManager() : lockManager
+  // 同一タブ内の取得待ち・保持中フラグ。runExclusive の呼び出し時点で
+  // 同期的に立てることで、同一タブの重複要求をキューへ並べずに拒否する。
+  let activeInTab = false
 
   return {
     isAvailable() {
@@ -72,6 +77,8 @@ export function createWebAuthMutationLock(
     },
     async runExclusive<T>(fn: () => Promise<T>): Promise<AuthMutationLockResult<T>> {
       if (manager === null) return { status: 'unavailable' }
+      if (activeInTab) return { status: 'busy' }
+      activeInTab = true
       const controller = new AbortController()
       let granted = false
       let timedOut = false
@@ -113,6 +120,7 @@ export function createWebAuthMutationLock(
         throw error
       } finally {
         clearTimeout(timer)
+        activeInTab = false
       }
     },
   }

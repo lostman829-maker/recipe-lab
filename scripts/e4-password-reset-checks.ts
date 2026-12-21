@@ -8,6 +8,7 @@ import path from 'node:path'
 import {
   AuthOrchestrator,
   RESET_COMPLETED_MESSAGE,
+  RESET_GENERIC_FAILURE_MESSAGE,
   RESET_SENT_MESSAGE,
   type OrchestratorClient,
 } from '../src/auth/authOrchestrator'
@@ -338,8 +339,32 @@ async function main() {
     const reentry = await lockA.runExclusive(async () =>
       lockA.runExclusive(async () => 1),
     )
-    check('土台 同一タブ再入は取得タイムアウトで実行されない',
-      reentry.status === 'acquired' && reentry.value.status === 'timeout')
+    check('R1新規-1 同一タブ再入はキューへ並ばず即時busyで実行されない',
+      reentry.status === 'acquired' && reentry.value.status === 'busy')
+    // 外側処理が取得タイムアウトより短く終わる独立した同時呼び出しでも、
+    // 待機していた2回目が解放後に遅れて実行されないこと。
+    const gate2 = deferred<void>()
+    const dupOrder: string[] = []
+    const dupFirst = lockA.runExclusive(async () => {
+      dupOrder.push('first-start')
+      await gate2.promise
+      dupOrder.push('first-end')
+      return 1
+    })
+    await flush()
+    const dupSecond = await lockA.runExclusive(async () => {
+      dupOrder.push('second')
+      return 2
+    })
+    gate2.resolve()
+    const dupFirstResult = await dupFirst
+    await flush()
+    check('R1新規-1 同一タブ同時呼び出しは外側が短時間で終わっても2回目を実行しない',
+      dupSecond.status === 'busy' && dupFirstResult.status === 'acquired' &&
+        dupOrder.join(',') === 'first-start,first-end')
+    const afterRelease = await lockA.runExclusive(async () => 3)
+    check('R1新規-1 解放後の同一タブ操作は通常どおり取得できる',
+      afterRelease.status === 'acquired' && afterRelease.value === 3)
 
     const store = sharedStorage()
     const ps = createPasswordResetStorage(store)
@@ -627,6 +652,9 @@ async function main() {
     check('F 別ユーザーイベントで不一致・updateUserも自動サインアウトもしない',
       r.status === 'suppressed' && tab.mock.count('updateUser') === 0 &&
         tab.mock.count('signOut') === 0 && tab.storage.readMarker() !== null)
+    // claim終了に伴うロック解放の完了を待ってから明示的に中断する
+    // （解放前の同一タブ要求はR1新規-1のガードでbusyになる）。
+    await flush()
     const interrupted = await tab.orchestrator.interruptPasswordReset()
     check('F 抑止表示からの明示的中断でsignOut(scope:local)＋マーカー・フラグ消去',
       interrupted.status === 'cancelled' && tab.mock.calls.includes('signOut:local') &&
@@ -793,6 +821,85 @@ async function main() {
       r.status === 'busy' && tab2.mock.count('signOut') === 0 &&
         tab1.orchestrator.getSnapshot().passwordReset.mode === 'recovery')
     await tab1.orchestrator.cancelPasswordReset()
+  }
+
+  // ---------- R1新規-1: 同一タブの重複操作（signOut・中断） ----------
+  {
+    const env = freshEnv()
+    const gate = deferred<{ error: null }>()
+    const tab = makeTab({ ...env, mockOptions: { signOutBehavior: () => gate.promise } })
+    await tab.orchestrator.start()
+    await tab.orchestrator.signIn('a@example.com', 'password-1')
+    const first = tab.orchestrator.signOut()
+    await waitFor(() => tab.mock.count('signOut') === 1, 'signOut start')
+    const second = tab.orchestrator.signOut()
+    gate.resolve({ error: null })
+    await Promise.all([first, second])
+    await flush()
+    check('R1新規-1 同一タブでsignOutを重ねてもdoSignOutは1回だけ',
+      tab.mock.count('signOut') === 1 &&
+        tab.orchestrator.getSnapshot().phase === 'signedOut')
+  }
+  {
+    const env = freshEnv()
+    env.shared.uid = UID_A
+    const gate = deferred<{ error: null }>()
+    const tab = makeTab({ ...env, mockOptions: { signOutBehavior: () => gate.promise } })
+    tab.storage.writeMarker(T0)
+    await tab.orchestrator.start()
+    const first = tab.orchestrator.interruptPasswordReset()
+    await waitFor(() => tab.mock.count('signOut') === 1, 'interrupt signOut start')
+    const second = await tab.orchestrator.interruptPasswordReset()
+    gate.resolve({ error: null })
+    const firstResult = await first
+    await flush()
+    check('R1新規-1 同一タブで中断を重ねても2回目はbusyで遅延実行されない',
+      second.status === 'busy' && firstResult.status === 'cancelled' &&
+        tab.mock.count('signOut') === 1 && tab.storage.readMarker() === null)
+  }
+
+  // ---------- R1新規-2: セッション確認失敗で送信・交換へ進まない ----------
+  {
+    const env = freshEnv()
+    const tab = makeTab({
+      ...env,
+      mockOptions: {
+        getSessionBehavior: async (attempt, shared) =>
+          attempt === 1
+            ? { uid: shared.uid, error: null }
+            : { uid: null, error: { status: 503, name: 'AuthRetryableFetchError' } },
+      },
+    })
+    tab.storage.writeRequest(T0)
+    await tab.orchestrator.start()
+    const r = await tab.orchestrator.requestPasswordReset('a@example.com')
+    check('R1新規-2 送信経路でセッション確認失敗なら送信もフラグ変更もしない',
+      r.status === 'error' && r.message === RESET_GENERIC_FAILURE_MESSAGE &&
+        tab.mock.count('resetPasswordForEmail') === 0 &&
+        tab.storage.readRequest()?.requestedAt === T0)
+  }
+  {
+    const env = freshEnv()
+    const tab = makeTab({
+      ...env,
+      code: 'code-s',
+      mockOptions: {
+        getSessionBehavior: async () => ({
+          uid: null,
+          error: { status: 503, name: 'AuthRetryableFetchError' },
+        }),
+      },
+    })
+    tab.storage.writeRequest(T0)
+    await tab.orchestrator.start()
+    check('R1新規-2 交換経路でセッション確認失敗なら交換もフラグ消費もしない',
+      tab.mock.count('exchangeCodeForSession') === 0 &&
+        tab.mock.count('signOut') === 0 &&
+        tab.storage.readRequest()?.requestedAt === T0 &&
+        tab.storage.readMarker() === null &&
+        tab.orchestrator.getSnapshot().passwordReset.mode === 'notice' &&
+        tab.orchestrator.getSnapshot().passwordReset.message ===
+          RESET_GENERIC_FAILURE_MESSAGE)
   }
 
   // ---------- 分類G: ソース確認 ----------
